@@ -8,6 +8,12 @@ const MIN_WIDTH: f32 = 300.;
 const HOME: f32 = 66.;
 const BLADE: f32 = 21.;
 const SWEEP: f32 = 54.;
+// Blade limits include the outer pines and a margin for the snowbank slope.
+const OUTER: f32 = 16.;
+const CABIN_EDGE: f32 = 110.;
+// Watch the scenery inside the blade limits, away from the refill slopes.
+const CABIN_TRIGGER: f32 = 2.5;
+const PINES_EDGE: f32 = 62.;
 const MAX_TRIPS_WITHOUT_SKIS: u8 = 2;
 // Leave room to collect snow between the cabin and the runway in split panes.
 fn runway(width: f32) -> f32 {
@@ -82,8 +88,8 @@ impl Winter {
 
     fn target(&self, width: f32) -> f32 {
         match self.route {
-            Route::Left => 44.,
-            Route::Right => width - 44.,
+            Route::Left => OUTER + BLADE,
+            Route::Right => width - OUTER - BLADE,
             Route::Center => width * 0.5 - runway(width) * 0.5 - BLADE - 12.,
             Route::Stroll | Route::Ski => width - 72.,
         }
@@ -92,7 +98,8 @@ impl Winter {
     fn segment(&self, width: f32) -> (f32, f32) {
         let end = self.target(width);
         let start = match self.route {
-            Route::Left | Route::Right => end - self.direction() * SWEEP,
+            Route::Left => CABIN_EDGE + BLADE,
+            Route::Right => width - PINES_EDGE - BLADE,
             Route::Center => (end - SWEEP).max(HOME),
             _ => end,
         };
@@ -103,7 +110,7 @@ impl Winter {
             Leg::Push => (start, end),
             Leg::Throw => (end, end),
             Leg::Spread => (end, spread_end),
-            Leg::Back if self.ski_next => (spread_end, HOME),
+            Leg::Back if self.route == Route::Center && self.ski_next => (spread_end, HOME),
             Leg::Back => (end, HOME),
         }
     }
@@ -125,13 +132,23 @@ impl Winter {
     }
 
     fn choose_route(&mut self, sim: &SnowSimulation) -> Route {
-        // Start on skis and bound the wait even after Send shakes the
+        // On a clear doorstep, start on skis and bound the wait even after Send shakes the
         // drift nearly bare. The center route still gets its immediate lap.
         if std::mem::take(&mut self.ski_next) || self.trips_without_skis >= MAX_TRIPS_WITHOUT_SKIS {
             self.trips_without_skis = 0;
             return Route::Ski;
         }
         self.trips_without_skis += 1;
+        let width = sim.cap_width;
+        let left = peak(sim, OUTER, CABIN_EDGE);
+        let right = peak(sim, width - PINES_EDGE, width - OUTER);
+        if left.max(right) >= 4. {
+            return if left >= right {
+                Route::Left
+            } else {
+                Route::Right
+            };
+        }
         let fill = sim.fill_ratio();
         if fill < 0.22 {
             return if self.route == Route::Stroll {
@@ -143,13 +160,10 @@ impl Winter {
         }
         // Favor the snowier edge. A freshly cleared strip is a poor
         // place to shovel again, even if the rest of the cap is full.
-        let width = sim.cap_width;
         let takeoff = (width - runway(width)) * 0.5 - 12.;
         if self.rng.next_f32() < 0.24 && sim.drift_at(takeoff - 15.) > 1. {
             return Route::Center;
         }
-        let left = sim.drift_at(50.);
-        let right = sim.drift_at(width - 50.);
         if left.max(right) < 1. {
             Route::Stroll
         } else if self.rng.range(0., left + right) < left {
@@ -165,11 +179,19 @@ impl Winter {
             return;
         }
         if self.leg == Leg::Home {
-            self.wait -= dt;
-            if self.wait > 0. {
-                return;
+            // Finish ongoing trips, but don't let an idle timer or a ski lap
+            // delay clearing the cabin and the three nearby trees.
+            if peak(sim, 20., 104.) >= CABIN_TRIGGER {
+                // Leave a queued ski lap intact for the next clear departure.
+                self.trips_without_skis = (self.trips_without_skis + 1).min(MAX_TRIPS_WITHOUT_SKIS);
+                self.route = Route::Left;
+            } else {
+                self.wait -= dt;
+                if self.wait > 0. {
+                    return;
+                }
+                self.route = self.choose_route(sim);
             }
-            self.route = self.choose_route(sim);
             self.leg = Leg::Out;
         }
 
@@ -179,7 +201,7 @@ impl Winter {
         match self.leg {
             Leg::Push => {
                 let offset = BLADE * self.direction();
-                self.load += sweep(sim, old_x + offset, new_x + offset);
+                self.load += sweep(sim, old_x + offset, new_x + offset, self.route);
             }
             Leg::Spread => {
                 let left = width * 0.5 - runway(width) * 0.5;
@@ -223,14 +245,31 @@ impl Winter {
     }
 }
 
-// Sweep each crossed bin exactly once, including at low frame rates.
-fn sweep(sim: &mut SnowSimulation, a: f32, b: f32) -> f32 {
+fn peak(sim: &SnowSimulation, a: f32, b: f32) -> f32 {
     let dx = sim.bin_w();
+    sim.drift[(a / dx).ceil() as usize..(b / dx).ceil() as usize]
+        .iter()
+        .copied()
+        .fold(0., f32::max)
+}
+
+// Sweep every crossed bin, including at low frame rates.
+fn sweep(sim: &mut SnowSimulation, a: f32, b: f32, route: Route) -> f32 {
+    let dx = sim.bin_w();
+    // On the way past the cabin the back of the blade catches snow
+    // that slid into the cleared strip during the last physics step.
+    let a = if route == Route::Left {
+        (a + 8.).min(CABIN_EDGE)
+    } else {
+        a
+    };
     let start = ((a.min(b) / dx).ceil() as usize).min(sim.drift.len());
     let end = ((a.max(b) / dx).ceil() as usize).min(sim.drift.len());
     let mut area = 0.;
+    // Even a full 16px bank must fall below the cabin trigger in one pass.
+    let fraction = if route == Route::Left { 0.92 } else { 0.84 };
     for h in &mut sim.drift[start..end] {
-        let removed = (*h - 0.8).max(0.) * 0.84;
+        let removed = (*h - 0.8).max(0.) * fraction;
         *h -= removed;
         area += removed * dx;
     }
@@ -318,6 +357,8 @@ mod tests {
             for (h, cap) in sim.drift.iter_mut().zip(&sim.cap) {
                 *h = cap.min(3.);
             }
+            // Leave the doorstep below the priority threshold.
+            sweep(&mut sim, CABIN_EDGE, OUTER, Route::Left);
             let mut winter = Winter::new(42);
             winter.configure(CRAB, true);
             winter.route = Route::Center;
@@ -341,6 +382,95 @@ mod tests {
             assert_eq!(winter.route, Route::Ski);
             advance_to(&mut winter, &mut sim, Leg::Home);
             assert!(!winter.ski_next);
+        }
+    }
+
+    #[test]
+    fn cabin_wakes_idle_mascot_before_skis_or_deeper_right_bank() {
+        for (width, x) in [(300., 24.), (680., HOME), (1800., 96.)] {
+            let mut sim = SnowSimulation::new(8, 12.);
+            sim.ensure_width(width);
+            sim.drift.fill(0.);
+            let bin = (x / sim.bin_w()).round() as usize;
+            let right = ((width - 32.) / sim.bin_w()).round() as usize;
+            sim.drift[right] = 9.;
+            sim.drift[bin] = CABIN_TRIGGER - 0.1;
+            let mut winter = Winter::new(8);
+            winter.configure(CRAB, false);
+            winter.wait = 75.;
+            winter.step(DT, &mut sim);
+            assert_eq!(winter.leg, Leg::Home);
+            sim.drift[bin] = CABIN_TRIGGER;
+            winter.step(DT, &mut sim);
+            assert_eq!((winter.leg, winter.route), (Leg::Out, Route::Left));
+            advance_to(&mut winter, &mut sim, Leg::Home);
+            assert!(sim.drift[bin] < 1.);
+            assert_eq!(sim.drift[right], 9.);
+            winter.step(DT, &mut sim);
+            assert_eq!(winter.leg, Leg::Home);
+        }
+    }
+
+    #[test]
+    fn deep_cabin_bank_delays_but_does_not_cancel_queued_ski_lap() {
+        let mut sim = SnowSimulation::new(8, 12.);
+        sim.drift.fill(16.);
+        let mut winter = Winter::new(8);
+        winter.configure(CRAB, true);
+        winter.trips_without_skis = 0;
+        winter.ski_next = true;
+        winter.step(DT, &mut sim);
+        assert_eq!(winter.route, Route::Left);
+        advance_to(&mut winter, &mut sim, Leg::Back);
+        assert_eq!(winter.x(sim.cap_width), winter.target(sim.cap_width));
+        advance_to(&mut winter, &mut sim, Leg::Home);
+        assert!(peak(&sim, 20., 104.) < CABIN_TRIGGER);
+        advance_to(&mut winter, &mut sim, Leg::Out);
+        assert_eq!(winter.route, Route::Ski);
+    }
+
+    #[test]
+    fn snowfall_clears_the_doorstep_without_trapping_the_mascot_at_home() {
+        for width in [300., 680., 1800.] {
+            let sky = super::super::SkyGeometry::strip(width, 84.);
+            let mut sim = SnowSimulation::new(8, 12.);
+            sim.ensure_width(width);
+            let mut winter = Winter::new(8);
+            winter.configure(CRAB, true);
+            let mut skied = false;
+            for frame in 0..900 {
+                sim.step(DT, sky);
+                winter.step(DT, &mut sim);
+                if frame == 0 {
+                    assert_eq!(winter.route, Route::Left);
+                }
+                if frame == 90 {
+                    assert!(sim.drift_at(HOME) < CABIN_TRIGGER);
+                }
+                skied |= winter.route == Route::Ski;
+            }
+            assert!(skied, "mascot stuck clearing at width {width}");
+        }
+    }
+
+    #[test]
+    fn isolated_bank_at_last_pine_gets_cleared_before_center_work() {
+        let mut sim = SnowSimulation::new(8, 12.);
+        sim.drift.fill(0.);
+        let dx = sim.bin_w();
+        for (i, height) in sim.drift.iter_mut().enumerate() {
+            if (60.0..104.0).contains(&(i as f32 * dx)) {
+                *height = 8.;
+            }
+        }
+        let mut winter = Winter::new(8);
+        winter.configure(CRAB, true);
+        winter.trips_without_skis = 0;
+        advance_to(&mut winter, &mut sim, Leg::Out);
+        assert_eq!(winter.route, Route::Left);
+        advance_to(&mut winter, &mut sim, Leg::Throw);
+        for x in [HOME, 83., 96.] {
+            assert!(sim.drift_at(x) < 3.);
         }
     }
 
