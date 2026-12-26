@@ -488,7 +488,7 @@ impl SettingsView {
             WindowBackground::Solid => ("solid", "The theme color hides your desktop."),
             WindowBackground::Wallpaper if cfg!(target_os = "macos") => (
                 "wallpaper",
-                "Caches your macOS wallpaper without icons. The first load may require folder access.",
+                "Shows your wallpaper or Marea video without desktop icons. Photos may need folder access.",
             ),
             WindowBackground::Wallpaper => ("solid", "System wallpaper is available on macOS."),
             WindowBackground::Photo(_) => (
@@ -556,7 +556,7 @@ impl SettingsView {
             rows.push(self.row(
                 None,
                 false,
-                "Photo visibility",
+                SliderKind::PhotoVisibility.label(),
                 None,
                 vec![self.slider(
                     SliderKind::PhotoVisibility,

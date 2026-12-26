@@ -8966,16 +8966,18 @@ impl Render for Shell {
         if self.theme_project.as_ref() != Some(project) {
             self.theme_project = Some(project.clone());
         }
-        // Never expose the desktop while the wallpaper is loading or unavailable.
         let glass = surface.glass;
-        if self.window_glass != Some(glass) {
-            self.window_glass = Some(glass);
-            window.set_background_appearance(crate::theme::window_backdrop(glass));
-        }
         #[cfg(target_os = "macos")]
-        let desktop_wallpaper = (p.window_background == WindowBackground::Wallpaper)
-            .then(|| self.wallpaper.image(expanded, window, cx))
-            .flatten()
+        let was_native = self.wallpaper.native_visible;
+        #[cfg(target_os = "macos")]
+        let desktop_wallpaper = self
+            .wallpaper
+            .image(
+                p.window_background == WindowBackground::Wallpaper,
+                expanded,
+                window,
+                cx,
+            )
             .map(|image| {
                 div()
                     .debug_selector(|| "window-wallpaper".into())
@@ -8993,6 +8995,22 @@ impl Render for Shell {
             });
         #[cfg(not(target_os = "macos"))]
         let desktop_wallpaper: Option<gpui::Div> = None;
+        #[cfg(target_os = "macos")]
+        let (appearance, root_fill) = wallpaper::backdrop(
+            shell_fill(),
+            glass,
+            self.wallpaper.native_visible,
+            p.photo_visibility,
+        );
+        #[cfg(target_os = "macos")]
+        let underlay_changed = was_native != self.wallpaper.native_visible;
+        #[cfg(not(target_os = "macos"))]
+        let (appearance, root_fill, underlay_changed) =
+            (crate::theme::window_backdrop(glass), shell_fill(), false);
+        if self.window_glass != Some(glass) || underlay_changed {
+            self.window_glass = Some(glass);
+            window.set_background_appearance(appearance);
+        }
         self.sync_settings(cx);
         self.sidebar_fraction = match &self.sidebar_slide {
             Some(slide) => {
@@ -9200,7 +9218,7 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .size_full()
-            .bg(shell_fill())
+            .bg(root_fill)
             .children(desktop_wallpaper)
             .when_some(window_photo, |root, view| {
                 root.child(view.cached(StyleRefinement::default().absolute().size_full()))

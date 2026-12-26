@@ -1,13 +1,34 @@
 //! Paint the display's picture inside an opaque window. No screen capture.
+mod native;
+
 use gpui::{Context, DisplayId, ImageCacheError, Img, RenderImage, Resource, Window, img};
 use objc2_app_kit::NSWorkspace;
 use std::{path::Path, sync::Arc};
+
+/// The film is an AppKit sibling under GPUI. Tint only the root, leaving text,
+/// chrome and inset surfaces at their normal theme values.
+pub(super) fn backdrop(
+    mut base: gpui::Hsla,
+    glass: bool,
+    native: bool,
+    visibility: u32,
+) -> (gpui::WindowBackgroundAppearance, gpui::Hsla) {
+    if native {
+        base.a = 1. - visibility.clamp(5, 40) as f32 / 100.;
+        (gpui::WindowBackgroundAppearance::OpaqueWithUnderlay, base)
+    } else {
+        (crate::theme::window_backdrop(glass), base)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Wallpaper {
     display: Option<DisplayId>,
     source: Option<Resource>,
     expanded: Option<bool>,
+    native: Option<native::Native>,
+    reduced: bool,
+    pub(super) native_visible: bool,
 }
 
 impl Wallpaper {
@@ -27,10 +48,19 @@ impl Wallpaper {
 
     pub(super) fn image(
         &mut self,
+        enabled: bool,
         expanded: bool,
         window: &mut Window,
         cx: &mut Context<super::Shell>,
     ) -> Option<Img> {
+        self.native_visible = false;
+        if !enabled || !expanded {
+            self.native = None;
+        }
+        if !enabled {
+            self.invalidate();
+            return None;
+        }
         let refresh = self.expanded != Some(expanded);
         if refresh {
             let display = window.display(cx).map(|d| d.id());
@@ -46,10 +76,31 @@ impl Wallpaper {
         if !expanded {
             return None;
         }
+        if refresh && self.native.is_none() {
+            self.native = native::Native::new(window, cx);
+        }
+        if let Some(native) = &self.native {
+            if refresh || self.reduced != cx.reduce_motion() {
+                self.reduced = cx.reduce_motion();
+                native.update(self.source.as_ref(), self.reduced);
+            }
+            self.native_visible = native.visible();
+            if self.native_visible {
+                return None;
+            }
+        }
         let source = self.source.as_ref()?;
         let Resource::Path(path) = source else {
             return None;
         };
+        // AppKit handles HEIC, which the raster decoder doesn't support.
+        if self.native.is_some()
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif")
+            })
+        {
+            return None;
+        }
         let key = gpui::hash(&("desktop-wallpaper", source));
         let view = cx.entity_id();
         let image = crate::image_memory::images(cx)
@@ -87,6 +138,29 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets/monocode.png")
             .into()
+    }
+
+    #[test]
+    fn a_native_picture_only_transmits_the_selected_amount_through_the_root() {
+        let base = gpui::hsla(0.6, 0.8, 0.15, 1.);
+        for (slider, expected) in [(0, 0.95), (24, 0.76), (100, 0.60)] {
+            let (appearance, fill) = backdrop(base, false, true, slider);
+            assert_eq!(
+                appearance,
+                gpui::WindowBackgroundAppearance::OpaqueWithUnderlay
+            );
+            assert!((fill.a - expected).abs() < 0.001);
+            assert_eq!((fill.h, fill.s, fill.l), (base.h, base.s, base.l));
+        }
+        assert_eq!(
+            backdrop(base, false, false, 24),
+            (gpui::WindowBackgroundAppearance::Opaque, base)
+        );
+        let glass = gpui::hsla(0.6, 0.8, 0.15, 0.5);
+        assert_eq!(
+            backdrop(glass, true, false, 24),
+            (gpui::WindowBackgroundAppearance::Blurred, glass)
+        );
     }
 
     #[test]

@@ -169,7 +169,7 @@ impl SliderKind {
             SliderKind::Hue => "Hue",
             SliderKind::Saturation => "Saturation",
             SliderKind::DarkLightness => "Dark-mode lightness",
-            SliderKind::PhotoVisibility => "Photo visibility",
+            SliderKind::PhotoVisibility => "Background visibility",
             SliderKind::SidebarOpacity => "Sidebar opacity",
             SliderKind::BackgroundEmpty => "Empty chat background visibility",
             SliderKind::BackgroundSession => "Session background visibility",

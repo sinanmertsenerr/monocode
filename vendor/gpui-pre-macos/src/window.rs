@@ -2217,8 +2217,13 @@ impl PlatformWindow for MacWindow {
         let mut this = self.0.as_ref().lock();
         this.background_appearance = background_appearance;
 
-        let opaque = background_appearance == WindowBackgroundAppearance::Opaque;
-        this.renderer.update_transparency(!opaque);
+        // An underlay is inside the window. Only Metal needs alpha in that case.
+        let opaque = matches!(
+            background_appearance,
+            WindowBackgroundAppearance::Opaque | WindowBackgroundAppearance::OpaqueWithUnderlay
+        );
+        this.renderer
+            .update_transparency(background_appearance != WindowBackgroundAppearance::Opaque);
 
         unsafe {
             this.native_window.setOpaque_(opaque as BOOL);

@@ -377,7 +377,7 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "window-background",
         Section::Appearance,
         "Window background",
-        "full-screen background full screen fullscreen photo image wallpaper solid opaque transparency glass desktop photo visibility sidebar opacity main pane glass translucent vibrancy",
+        "full-screen background visibility full screen fullscreen photo image Marea live wallpaper video solid opaque transparency glass desktop photo visibility sidebar opacity main pane glass translucent vibrancy",
     ),
     (
         "inset-layout",
@@ -684,6 +684,20 @@ mod tests {
                         .all(|r| r.setting != Some("wayland-window-decorations"))
                 );
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_wallpaper_search_finds_the_window_setting() {
+        for query in ["Marea", "live wallpaper", "background visibility"] {
+            assert!(
+                search(query, "").iter().any(|result| {
+                    result.section == Section::Appearance
+                        && result.setting == Some("window-background")
+                }),
+                "{query}"
+            );
         }
     }
 

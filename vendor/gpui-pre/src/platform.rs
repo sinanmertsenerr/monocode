@@ -2806,6 +2806,10 @@ pub enum WindowBackgroundAppearance {
     /// opaque background color instead.
     #[default]
     Opaque,
+    /// An opaque window with a native view behind the transparent Metal surface.
+    /// The compositor must still occlude the desktop and other windows.
+    #[cfg(target_os = "macos")]
+    OpaqueWithUnderlay,
     /// Plain alpha transparency.
     Transparent,
     /// Transparency, but the contents behind the window are blurred.
