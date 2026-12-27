@@ -7,6 +7,19 @@ import notify
 @MainActor
 final class WindowWallpaper {
   private static let marea = "com.sinanmertsener.Marea"
+  // The embedded player yields ownership while standalone Marea is open.
+  // Both write to the original desktop channel and share its clock.
+  static func producer(_ lookup: (String) -> URL?) -> URL? {
+    lookup(marea) ?? lookup("com.dynamicisland.app")
+  }
+
+  private static var runningProducer: URL? {
+    producer { id in
+      NSRunningApplication.runningApplications(withBundleIdentifier: id)
+        .first(where: { !$0.isTerminated })?.bundleURL
+    }
+  }
+
   private struct Options: Decodable {
     let manuallyPaused: Bool
     let pauseOnBattery: Bool
@@ -16,6 +29,8 @@ final class WindowWallpaper {
   private let view = WallpaperView(frame: .zero)
   private var signal: ((Bool) -> Void)?
   private var observations: [(NotificationCenter, NSObjectProtocol)] = []
+  private var applications: NSKeyValueObservation?
+  private var producerURL: URL?
   private var registrations: [Int32] = []
   private var pending: Task<Void, Never>?
   private var selected: WallpaperSource?
@@ -35,8 +50,12 @@ final class WindowWallpaper {
     let workspace = NSWorkspace.shared.notificationCenter
     let app = NotificationCenter.default
     let distributed = DistributedNotificationCenter.default()
-    for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-      observe(workspace, name, application: Self.marea) { $0.refresh() }
+    // Menu-bar apps may exit without a workspace termination notification.
+    applications = NSWorkspace.shared.observe(\.runningApplications, options: []) { [weak self] _, _ in
+      Task { @MainActor [weak self] in
+        guard let self, self.signal != nil, self.producerURL != Self.runningProducer else { return }
+        self.refresh()
+      }
     }
     for name in [NSWindow.didChangeScreenNotification, NSWindow.didBecomeKeyNotification] {
       observe(app, name, object: host.window) { owner in owner.refresh() }
@@ -87,12 +106,8 @@ final class WindowWallpaper {
   }
 
   private func observe(_ center: NotificationCenter, _ name: Notification.Name, object: Any? = nil,
-                       application: String? = nil, action: @escaping @Sendable @MainActor (WindowWallpaper) -> Void) {
-    let observer = center.addObserver(forName: name, object: object, queue: .main) { [weak self] note in
-      if let application {
-        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-        guard app?.bundleIdentifier == application else { return }
-      }
+                       action: @escaping @Sendable @MainActor (WindowWallpaper) -> Void) {
+    let observer = center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, self.signal != nil else { return }
         action(self)
@@ -131,8 +146,8 @@ final class WindowWallpaper {
     guard let number else { return }
     let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue()
     let displayID = uuid.map { CFUUIDCreateString(nil, $0) as String }
-    let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.marea)
-      .first(where: { !$0.isTerminated })?.bundleURL
+    let app = Self.runningProducer
+    producerURL = app
     let root = URL.applicationSupportDirectory.appending(path: "Marea")
     let system = fallback.map(WallpaperSource.still)
     pending = Task { [weak self] in
@@ -205,6 +220,8 @@ final class WindowWallpaper {
   /// Rust owns the signal context. No pending callback can use it after close.
   func close() {
     signal = nil
+    applications?.invalidate()
+    applications = nil
     pending?.cancel()
     pending = nil
     for token in registrations { notify_cancel(token) }

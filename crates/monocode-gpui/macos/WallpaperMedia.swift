@@ -37,10 +37,13 @@ enum WallpaperSource: Equatable, Sendable {
     let id = choice.id
     let ext = choice.fileExtension
     let movie, poster: URL
-    if ["tide", "silk", "alpine", "mist", "eclipse", "dunes"].contains(id) {
+    if ["tide", "silk", "alpine", "mist", "eclipse", "dunes", "ignition", "sentinel", "singularity"].contains(id) {
       guard ext == "mp4" else { return nil }
       // The application may link its gallery to its own embedded extension.
-      let images = app.appending(path: "Contents/Resources/Wallpapers").resolvingSymlinksInPath()
+      let resources = app.appending(path: "Contents/Resources")
+      let embedded = resources.appending(path: "Marea")
+      let images = (directory(embedded) ? embedded : resources)
+        .appending(path: "Wallpapers").resolvingSymlinksInPath()
       guard images.path.hasPrefix(app.resolvingSymlinksInPath().path + "/Contents/") else { return nil }
       movie = images.appending(path: id + ".mp4")
       poster = images.appending(path: id + ".jpg")
