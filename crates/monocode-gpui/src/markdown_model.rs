@@ -10,6 +10,7 @@ pub(crate) struct InlineStyle {
     pub strikethrough: bool,
     pub link: Option<String>,
     pub link_id: u32,
+    pub image: bool,
     pub code_id: u32,
     pub task: Option<TaskMarker>,
     pub math: bool,
@@ -724,6 +725,28 @@ fn inline_span(
         Tag::Strong => style.bold = true,
         Tag::Emphasis => style.italic = true,
         Tag::Strikethrough => style.strikethrough = true,
+        Tag::Image { dest_url, .. }
+            if style.link.is_none()
+                && dest_url.as_ref() != "streamdown:incomplete-link"
+                && !dest_url.starts_with("data:") =>
+        {
+            *next_span += 1;
+            style.image = true;
+            style.link_id = *next_span;
+            let label = dest_url
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Görsel")
+                .to_string();
+            style.link = Some(dest_url.into_string());
+            if matches!(events.peek(), Some(Event::End(TagEnd::Image))) {
+                out.push(InlineRun {
+                    text: label,
+                    style: style.clone(),
+                });
+            }
+        }
         Tag::Link { dest_url, .. } if dest_url.as_ref() != "streamdown:incomplete-link" => {
             *next_span += 1;
             style.link = Some(dest_url.into_string());

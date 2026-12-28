@@ -786,6 +786,52 @@ impl Protocol {
                         );
                     }
                     "item/started" if p["item"]["type"] == "agentMessage" => {}
+                    "item/completed" if p["item"]["type"] == "imageGeneration" => {
+                        // Keep only the local reference. The full provider result can be
+                        // megabytes of base64 and must not enter the text or tool log.
+                        let item = &p["item"];
+                        let path = item["savedPath"].as_str().filter(|path| {
+                            crate::visual::validate_file_reference(path).is_ok()
+                                && std::path::Path::new(path).is_absolute()
+                                && crate::composer::image_mime(std::path::Path::new(path)).is_some()
+                        });
+                        if let (Some("completed" | "success"), Some(id), Some(path)) = (
+                            item["status"].as_str(),
+                            item["id"].as_str().filter(|id| !id.is_empty()),
+                            path,
+                        ) {
+                            let path = path
+                                .replace('\\', "/")
+                                .replace('%', "%25")
+                                .replace('#', "%23")
+                                .replace('<', "%3C")
+                                .replace('>', "%3E")
+                                .replace('&', "%26");
+                            let key = format!("generated-image-{id}");
+                            if !self.emitted.contains_key(&key) {
+                                let markdown = format!("![Üretilen görsel](<{path}>)");
+                                // Consecutive generations form one Markdown paragraph.
+                                // Keep each provider id for replay suppression, and
+                                // start a new group at the showcase's eight-item limit.
+                                let group = self
+                                    .text_key
+                                    .as_ref()
+                                    .filter(|k| k.starts_with("generated-image-"))
+                                    .filter(|k| {
+                                        self.emitted
+                                            .get(*k)
+                                            .is_some_and(|text| text.lines().count() < 8)
+                                    })
+                                    .cloned();
+                                if let Some(group) = group {
+                                    self.emitted.insert(key, String::new());
+                                    self.text(&group, &format!("\n{markdown}"), false, &mut events);
+                                } else {
+                                    self.text(&key, &markdown, false, &mut events);
+                                }
+                            }
+                        }
+                    }
                     "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                         events.push(Event::Reasoning(p["delta"].as_str().unwrap_or("").into()));
                         events.push(Event::Status("Thinking…".into()));
@@ -2675,6 +2721,56 @@ mod tests {
         assert!(claude.claude_usage_limit.is_none());
         let error = claude.frame(json!({"type":"result","is_error":true,"num_turns":1,"result":"Something else went wrong"}), &mut Vec::new()).unwrap_err();
         assert_eq!(error, "Something else went wrong");
+    }
+    #[test]
+    fn codex_saved_generation_is_one_local_preview_without_encoded_payload() {
+        let mut p = protocol(Kind::Codex);
+        let folder = if cfg!(windows) {
+            "C:/project"
+        } else {
+            "/project"
+        };
+        let mut item = json!({"id":"image1","type":"imageGeneration","status":"completed",
+            "savedPath":format!("{folder}/Çizim (1) #3.png"),"result":"not-for-history"});
+        let mut send = |event: &str, item: &Value| {
+            p.frame(
+                json!({"method":event,"params":{"item":item}}),
+                &mut Vec::new(),
+            )
+            .unwrap()
+        };
+        assert!(send("item/started", &item).is_empty());
+        let result = send("item/completed", &item);
+        assert_eq!(
+            result,
+            vec![
+                Event::BeginAssistant,
+                Event::Text(format!("![Üretilen görsel](<{folder}/Çizim (1) %233.png>)"))
+            ]
+        );
+        assert!(send("item/completed", &item).is_empty());
+        for n in 2..=9 {
+            item["id"] = json!(format!("image{n}"));
+            item["savedPath"] = json!(format!("{folder}/{n}.png"));
+            let group = send("item/completed", &item);
+            assert_eq!(group.first() == Some(&Event::BeginAssistant), n == 9);
+            let prefix = if n == 9 { "" } else { "\n" };
+            assert_eq!(
+                group.last(),
+                Some(&Event::Text(format!(
+                    "{prefix}![Üretilen görsel](<{folder}/{n}.png>)"
+                )))
+            );
+            assert!(send("item/completed", &item).is_empty());
+        }
+        item["id"] = json!("failed");
+        item["status"] = json!("failed");
+        assert!(send("item/completed", &item).is_empty());
+        item["status"] = json!("completed");
+        item["savedPath"] = json!("https://test.invalid/a.png");
+        assert!(send("item/completed", &item).is_empty());
+        item["savedPath"] = json!("/project/bad>\n[link](https://test.invalid).png");
+        assert!(send("item/completed", &item).is_empty());
     }
     #[test]
     fn codex_handshake_stream_snapshot_and_resume() {

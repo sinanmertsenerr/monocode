@@ -4,6 +4,7 @@
 //! function. The only application capability is the frozen `visual` component
 //! API; there is no filesystem, network, shell, DOM, or module loader.
 mod model;
+pub mod preview;
 pub use model::*;
 
 use rquickjs::{Context, Function, Object, Persistent, Runtime};
@@ -127,6 +128,12 @@ impl VisualRuntime {
 
 fn validate_event(node: &Node, id: &str, value: &serde_json::Value) -> Option<Result<(), String>> {
     let accepted = match node {
+        Node::Showcase { items, .. } => {
+            return items
+                .iter()
+                .flat_map(|i| std::iter::once(&i.view).chain(i.details.as_ref()))
+                .find_map(|child| validate_event(child, id, value));
+        }
         Node::Column { children, .. }
         | Node::Row { children, .. }
         | Node::Grid { children, .. }
@@ -189,6 +196,14 @@ fn collect_probes(node: &Node, probes: &mut Vec<(String, serde_json::Value)>) {
         return;
     }
     match node {
+        Node::Showcase { items, .. } => {
+            for item in items {
+                collect_probes(&item.view, probes);
+                if let Some(details) = &item.details {
+                    collect_probes(details, probes);
+                }
+            }
+        }
         Node::Column { children, .. }
         | Node::Row { children, .. }
         | Node::Grid { children, .. }

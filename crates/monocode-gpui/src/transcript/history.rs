@@ -278,7 +278,11 @@ impl TranscriptView {
                 f(at)
             }
         };
-        map(&mut self.visuals, f);
+        self.visuals = std::mem::take(&mut self.visuals)
+            .into_iter()
+            .filter_map(|((at, part), visual)| Some(((f(at)?, part), visual)))
+            .collect();
+        self.published.clear();
         map(&mut self.turn_changes, f);
         map(&mut self.prepared_parsers, f);
         map(&mut self.entrances, f);
@@ -423,11 +427,12 @@ impl TranscriptView {
             )
             .saturating_add(self.highlight_bytes)
             .saturating_add(self.markdown_cache.retained_bytes())
-            // Charge each retained interpreter's cap to the inactive cache.
+            // Include decoded artifacts and each retained interpreter's cap.
             .saturating_add(
                 self.visuals
-                    .len()
-                    .saturating_mul(monocode_core::visual::MEMORY_LIMIT_BYTES),
+                    .values()
+                    .map(visuals::CachedVisual::weight)
+                    .sum::<usize>(),
             )
     }
     pub(crate) fn suspend_history(&mut self, cx: &mut Context<Self>) -> bool {

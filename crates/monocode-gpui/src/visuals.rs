@@ -16,15 +16,39 @@ use std::{
 };
 
 mod charts;
+mod depth;
 pub(crate) mod dither;
+mod preview;
 mod scene;
+mod showcase;
+pub(crate) use preview::media_extension;
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Standard,
+    Pair,
+    LinkedPair,
+    Focus,
+}
+impl Stage {
+    fn height(self, normal: f32) -> f32 {
+        match self {
+            Self::Standard => normal,
+            Self::Pair | Self::LinkedPair => normal.min(228.),
+            Self::Focus => (normal * 1.4).clamp(288., 480.).max(normal),
+        }
+    }
+}
 
 /// The transcript must remeasure this row when its content changes.
 pub(crate) struct VisualChanged;
 pub(crate) struct VisualView {
-    document: VisualDocument,
+    title: String,
+    scope: Option<monocode_core::visual::preview::Scope>,
+    choices: HashMap<String, showcase::State>,
+    previews: HashMap<String, preview::Slot>,
     runtime: Option<VisualRuntime>,
     tree: Option<Node>,
     error: Option<String>,
@@ -37,6 +61,9 @@ pub(crate) struct VisualView {
     active: HashSet<String>,
     revision: u64,
     scene_cache: HashMap<String, Rc<RefCell<Option<SceneCache>>>>,
+    raster_count: usize,
+    // Shared with transcript accounting without borrowing an entity during eviction.
+    pub(crate) media_bytes: Rc<Cell<usize>>,
     /// Placed in an answer's prose: no title bar, its caption underneath.
     inline: Option<String>,
     /// When the visual first appeared, for its charts' entrances.
@@ -57,12 +84,32 @@ struct InputSlot {
     _subscription: gpui::Subscription,
 }
 struct SceneCache {
+    image: Option<std::sync::Arc<gpui::RenderImage>>,
+    palette: (Hsla, Hsla),
+    scale: f32,
     revision: u64,
     dimensions: [f32; 2],
     orbit: scene::Orbit,
     projection: Rc<scene::Projection>,
 }
 
+/// Keep labels on a solid surface even when the chat uses a busy photo or glass.
+fn surface() -> Hsla {
+    let mut bg = crate::theme::floating_fill();
+    if !crate::theme::is_light() {
+        bg.l = bg.l.clamp(0.115, 0.19);
+        if bg.s < 0.03 {
+            // Separate a visual from neutral editor chrome, even on a photograph.
+            bg.h = 214. / 360.;
+            bg.s = 0.21;
+            bg.l = 0.145;
+        } else {
+            bg.s = bg.s.min(0.22);
+        }
+    }
+    bg.a = 1.;
+    bg
+}
 fn color(token: &ThemeColor) -> Hsla {
     // Semantic hues need darker variants when the interface uses dark ink.
     let light_surface = content(1.).l < 0.5;
@@ -91,7 +138,7 @@ fn color(token: &ThemeColor) -> Hsla {
     };
     match token {
         ThemeColor::Ink => content(1.),
-        ThemeColor::Muted => content(0.6),
+        ThemeColor::Muted => content(0.78),
         ThemeColor::Faint => content(0.2),
         ThemeColor::Accent | ThemeColor::Series1 => accent_color(),
         // Series hues, tuned separately for dark and light surfaces.
@@ -112,21 +159,21 @@ fn control(id: impl Into<SharedString>) -> Stateful<Div> {
         .role(Role::Button)
         .focusable()
         .tab_stop(true)
-        .h(px(26.))
-        .px(px(9.))
+        .h(px(34.))
+        .px(px(12.))
         .flex()
         .items_center()
         .justify_center()
         .rounded_md()
-        .text_size(px(12.))
-        .line_height(px(16.))
+        .text_size(px(14.))
+        .line_height(px(20.))
         .cursor_pointer()
 }
 fn button(id: impl Into<SharedString>) -> Stateful<Div> {
     control(id)
         .border_1()
-        .border_color(content(0.12))
-        .text_color(content(0.8))
+        .border_color(content(0.23))
+        .text_color(content(0.94))
         .hover(|s| s.bg(content(0.06)).text_color(content(1.)))
         .focus(|s| s.border_color(accent_color()))
 }
@@ -138,7 +185,7 @@ fn tab_button(id: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
         .text_color(if selected {
             selected_text
         } else {
-            content(0.6)
+            content(0.78)
         })
         .when(selected, |d| d.bg(selected_fill))
         .hover(move |s| {
@@ -161,10 +208,76 @@ fn activated(event: &gpui::KeyDownEvent) -> bool {
     matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
 }
 
+impl SceneCache {
+    fn release(&mut self, cx: &mut gpui::App, window: Option<&mut Window>) {
+        if let Some(image) = self.image.take() {
+            if let Some(window) = window {
+                cx.drop_image(image, Some(window));
+            } else {
+                cx.defer(move |cx| cx.drop_image(image, None));
+            }
+        }
+    }
+}
+
 impl VisualView {
-    pub(crate) fn new(document: VisualDocument, _cx: &mut Context<Self>) -> Self {
-        let mut this = Self {
-            document,
+    fn clear_scenes(&mut self, cx: &mut gpui::App) {
+        for (_, cell) in self.scene_cache.drain() {
+            if let Some(cache) = cell.borrow_mut().as_mut() {
+                cache.release(cx, None);
+            }
+        }
+    }
+    pub(crate) fn new(document: VisualDocument, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::empty(cx);
+        this.initialize(&document);
+        this.title = document.title;
+        this
+    }
+    pub(crate) fn set_root(&mut self, root: Option<&str>, cx: &mut Context<Self>) {
+        self.set_scope(root, std::sync::Arc::default(), cx)
+    }
+    pub(crate) fn set_scope(
+        &mut self,
+        root: Option<&str>,
+        attached: std::sync::Arc<[std::path::PathBuf]>,
+        cx: &mut Context<Self>,
+    ) {
+        use monocode_core::{provider::Kind, visual::preview::Scope};
+        let scope = root.map(|base| {
+            let account = crate::accounts::get(cx)
+                .map(|state| state.read(cx).selected(Kind::Codex, base))
+                .unwrap_or_default();
+            Scope::new(std::path::Path::new(base), &account, attached)
+        });
+        if self.scope != scope {
+            self.scope = scope;
+            self.clear_previews(cx);
+            self.clear_scenes(cx);
+            self.changed(cx);
+        }
+    }
+    /// Markdown media already consists of data. It needs no script or interpreter.
+    pub(crate) fn media(tree: Node, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::empty(cx);
+        this.inline = Some(String::new());
+        match tree.validate() {
+            Ok(()) => this.tree = Some(tree),
+            Err(error) => this.error = Some(error),
+        }
+        this
+    }
+    fn empty(cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this, cx| {
+            this.clear_previews(cx);
+            this.clear_scenes(cx)
+        })
+        .detach();
+        Self {
+            title: String::new(),
+            scope: None,
+            choices: HashMap::new(),
+            previews: HashMap::new(),
             runtime: None,
             tree: None,
             error: None,
@@ -177,11 +290,11 @@ impl VisualView {
             active: HashSet::new(),
             revision: 0,
             scene_cache: HashMap::new(),
+            raster_count: 0,
+            media_bytes: Rc::default(),
             inline: None,
             motion: dither::Motion(std::time::Instant::now()),
-        };
-        this.initialize();
-        this
+        }
     }
     /// Draws the visual inside an answer, captioned, or back in its own row.
     pub(crate) fn set_inline(&mut self, caption: Option<String>, cx: &mut Context<Self>) {
@@ -190,15 +303,14 @@ impl VisualView {
             self.changed(cx);
         }
     }
-    fn initialize(&mut self) {
+    fn initialize(&mut self, document: &VisualDocument) {
         self.revision = self.revision.wrapping_add(1);
         self.error = None;
         self.tree = None;
         self.runtime = None;
-        match self
-            .document
+        match document
             .validate()
-            .and_then(|()| VisualRuntime::new(&self.document.source))
+            .and_then(|()| VisualRuntime::new(&document.source))
             .and_then(|mut runtime| {
                 let tree = runtime.render()?;
                 Ok((runtime, tree))
@@ -272,14 +384,29 @@ impl VisualView {
         self.dispatch(&handler, json!(value), cx);
     }
     fn node(&mut self, node: &Node, key: String, cx: &mut Context<Self>) -> AnyElement {
+        self.node_in(node, key, Stage::Standard, cx)
+    }
+    fn node_in(
+        &mut self,
+        node: &Node,
+        key: String,
+        stage: Stage,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.active.insert(key.clone());
         match node {
+            Node::Showcase {
+                items,
+                selected,
+                compare,
+            } => self.showcase(&key, items, *selected, *compare, cx),
+            Node::File { .. } | Node::Code { .. } => self.preview(key, node, stage, cx),
             Node::Column { children, gap }
             | Node::Row { children, gap }
             | Node::Grid { children, gap, .. }
             | Node::Card { children, gap } => {
                 let mut layout = div().w_full().min_w_0().gap(px(*gap));
-                if matches!(node, Node::Card { .. }) {
+                if key != "root" && matches!(node, Node::Card { .. }) {
                     layout = layout
                         .p_4()
                         .rounded_xl()
@@ -315,10 +442,10 @@ impl VisualView {
                 color: token,
             } => {
                 let font_size = match size {
-                    TextSize::Caption => 11.,
-                    TextSize::Small => 12.,
-                    TextSize::Body => 14.,
-                    TextSize::Subtitle => 17.,
+                    TextSize::Caption => 13.,
+                    TextSize::Small => 14.,
+                    TextSize::Body => 16.,
+                    TextSize::Subtitle => 18.,
                     TextSize::Title => 22.,
                     TextSize::Hero => 34.,
                 };
@@ -369,8 +496,8 @@ impl VisualView {
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .text_color(content(0.6))
+                            .text_size(px(15.))
+                            .text_color(content(0.78))
                             .truncate()
                             .child(label.clone()),
                     )
@@ -395,8 +522,8 @@ impl VisualView {
                                 )
                                 .children(detail.map(|detail| {
                                     div()
-                                        .text_size(px(12.))
-                                        .text_color(content(0.55))
+                                        .text_size(px(14.))
+                                        .text_color(content(0.76))
                                         .child(detail)
                                 })),
                         )
@@ -417,9 +544,16 @@ impl VisualView {
                     .overflow_x_scroll()
                     .flex()
                     .flex_col()
-                    .text_size(px(12.));
+                    .text_size(px(14.));
                 let count = columns.len().max(1);
-                let width = (self.width.get() / count as f32).max(100.);
+                let available = if matches!(stage, Stage::Pair | Stage::LinkedPair)
+                    && self.width.get() >= showcase::TWO_COLUMNS
+                {
+                    (self.width.get() - 52.) / 2.
+                } else {
+                    self.width.get() - 36.
+                };
+                let width = (available / count as f32).max(100.);
                 let row = |cells: &[String], header: bool| {
                     div()
                         .flex()
@@ -561,7 +695,7 @@ impl VisualView {
                             .flex()
                             .justify_between()
                             .gap_3()
-                            .text_size(px(12.))
+                            .text_size(px(14.))
                             .child(label.clone())
                             .child(format_number(*value)),
                     )
@@ -861,29 +995,51 @@ impl VisualView {
                 width,
                 height,
                 shapes,
-            } => drawing(*width, *height, shapes.clone()),
+            } => drawing(*width, *height, shapes.clone(), stage),
             Node::Scene {
                 width: _,
                 height,
                 objects,
                 camera,
-            } => self.scene(key, *height, objects.clone(), camera.clone(), cx),
+            } => self.scene(
+                key,
+                *height,
+                objects.clone().into(),
+                camera.clone(),
+                stage,
+                cx,
+            ),
         }
     }
     fn scene(
         &mut self,
         key: String,
         height: f32,
-        objects: Vec<SceneObject>,
+        objects: std::sync::Arc<[SceneObject]>,
         camera: Camera,
+        stage: Stage,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let orbit = *self.orbits.entry(key.clone()).or_default();
-        let wheel_key = key.clone();
-        let reset_key = key.clone();
-        let keyboard_key = key.clone();
-        let reset_keyboard = key.clone();
+        let height = stage.height(height);
+        // Sibling models share only the user's orbit delta. Each keeps its
+        // authored camera, projection, and texture, even when zoomed alone.
+        let track = if matches!(stage, Stage::Standard) {
+            key.clone()
+        } else {
+            key.rsplit_once('/')
+                .map_or(&*key, |(parent, _)| parent)
+                .to_owned()
+        };
+        let orbit = *self.orbits.entry(track.clone()).or_default();
+        let wheel_key = track.clone();
+        let keyboard_key = track.clone();
+        let drag_key = track.clone();
         let cache = self.scene_cache.entry(key.clone()).or_default().clone();
+        // Additional scenes retain the original vector drawing path.
+        let allow_raster = self.raster_count < 8;
+        if allow_raster {
+            self.raster_count += 1;
+        }
         let revision = self.revision;
         div()
             .flex()
@@ -901,7 +1057,7 @@ impl VisualView {
                     .focusable()
                     .tab_stop(true)
                     .aria_label(
-                        "3D scene; arrow keys orbit, plus and minus zoom, zero resets camera",
+                        "3B model. Oklarla döndür, artı ve eksiyle yakınlaştır, sıfırla ilk açıya dön.",
                     )
                     .h(px(height))
                     .overflow_hidden()
@@ -912,7 +1068,9 @@ impl VisualView {
                     .child(
                         canvas(
                             |_, _, _| {},
-                            move |bounds, _, window, _| {
+                            move |bounds, _, window, cx| {
+                                let scale=window.scale_factor();
+                                let palette=(content(1.),accent_color());
                                 let dimensions =
                                     [bounds.size.width.as_f32(), bounds.size.height.as_f32()];
                                 let mut cached = cache.borrow_mut();
@@ -920,19 +1078,22 @@ impl VisualView {
                                     c.revision != revision
                                         || c.dimensions != dimensions
                                         || c.orbit != orbit
+                                        || c.palette!=palette || c.scale!=scale || (!allow_raster && c.image.is_some())
                                 }) {
+                                    if let Some(old)=cached.as_mut(){old.release(cx,Some(window));}
+                                    let projection=Rc::new(scene::project(&objects,&camera,orbit,dimensions[0],dimensions[1]));
+                                    let image=if allow_raster{projection.raster(dimensions,scale)}else{None};
                                     *cached = Some(SceneCache {
+                                        image, palette, scale,
                                         revision,
                                         dimensions,
                                         orbit,
-                                        projection: Rc::new(scene::project(
-                                            &objects,
-                                            &camera,
-                                            orbit,
-                                            dimensions[0],
-                                            dimensions[1],
-                                        )),
+                                        projection,
                                     });
+                                }
+                                if let Some(img)=&cached.as_ref().unwrap().image
+                                    && window.paint_image(bounds,bounds,Default::default(),img.clone(),0,false).is_ok(){
+                                    return;
                                 }
                                 let projection = cached.as_ref().unwrap().projection.clone();
                                 drop(cached);
@@ -978,7 +1139,7 @@ impl VisualView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                            this.scene_drag = Some((key.clone(), event.position));
+                            this.scene_drag = Some((drag_key.clone(), event.position));
                             cx.stop_propagation();
                         }),
                     )
@@ -1011,70 +1172,94 @@ impl VisualView {
                         cx.stop_propagation();
                     })),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(11.))
-                    .text_color(content(0.45))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child("Drag to orbit · ⌘/Ctrl + scroll to zoom"),
-                    )
-                    .child(
-                        button(SharedString::from(format!(
-                            "visual-camera-reset-{reset_key}"
-                        )))
-                        .aria_label("Reset scene camera")
-                        .child("Reset camera")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.orbits.remove(&reset_key);
-                            cx.notify();
-                        }))
-                        .on_key_down(cx.listener(
-                            move |this, event, _, cx| {
-                                if activated(event) {
-                                    this.orbits.remove(&reset_keyboard);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }
-                            },
-                        )),
-                    ),
-            )
+            .when(!matches!(stage,Stage::LinkedPair),|d|d.child(self.camera_controls(&track,false,cx)))
             .into_any_element()
+    }
+
+    fn camera_controls(&self, key: &str, linked: bool, cx: &Context<Self>) -> Div {
+        let track = key.to_owned();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .w_full()
+            .flex_wrap()
+            .text_size(px(14.))
+            .text_color(content(0.80))
+            .child(div().flex_1().min_w(px(110.)).child(if linked {
+                "Birini sürükle, ikisi birlikte dönsün."
+            } else {
+                "Sürükle ve döndür"
+            }))
+            .child(
+                self.action(
+                    format!("visual-camera-reset-{key}"),
+                    "İlk açı",
+                    move |this, _, cx| {
+                        this.orbits.remove(&track);
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .aria_label("Kamerayı ilk açıya getir"),
+            )
     }
 }
 
 impl Render for VisualView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.document.title.clone();
+        let showcase = matches!(self.tree, Some(Node::Showcase { .. }));
         let tree = self.tree.clone();
         let width = self.width.clone();
         let entity = cx.entity().downgrade();
         self.active.clear();
+        self.raster_count = 0;
         let body = if let Some(tree) = tree {
             self.node(&tree, "root".into(), cx)
         } else {
             div().into_any_element()
         };
+        self.choices.retain(|key, _| self.active.contains(key));
+        self.retain_previews(cx);
         self.inputs.retain(|key, _| self.active.contains(key));
         self.tracks.retain(|key, _| self.active.contains(key));
         self.orbits.retain(|key, _| self.active.contains(key));
-        self.scene_cache.retain(|key, _| self.active.contains(key));
+        self.scene_cache.retain(|key, cell| {
+            let active = self.active.contains(key);
+            if !active && let Some(cache) = cell.borrow_mut().as_mut() {
+                cache.release(cx, Some(_window));
+            }
+            active
+        });
+        self.media_bytes
+            .set(self.retained_previews() + self.raster_count * 4 * 1024 * 1024);
         let inline = self.inline.clone();
-        // A visual in its own row is titled; placed in prose, it is captioned.
-        let header = inline.is_none().then(|| {
+        // A showcase starts with the decision, then puts the options directly
+        // under it. Other embedded visuals retain their ordinary caption.
+        let heading = match &inline {
+            Some(caption) if showcase => Some(caption),
+            Some(_) => None,
+            None => Some(&self.title),
+        };
+        let header = heading.filter(|title| !title.is_empty()).map(|title| {
             div()
                 .min_w_0()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(title)
+                .text_size(px(if showcase { 22. } else { 18. }))
+                .line_height(px(if showcase { 29. } else { 25. }))
+                .child(title.clone())
         });
         div()
             .id("native-session-visual")
             .debug_selector(|| "native-session-visual".into())
+            .bg(surface())
+            .border_1()
+            .border_color(content(0.14))
+            .rounded(px(16.))
+            .p(px(if self.width.get() < 360. { 12. } else { 18. }))
+            .font_family(crate::fonts::UI)
+            .line_height(px(22.))
             .relative()
             .w_full()
             .min_w_0()
@@ -1082,7 +1267,7 @@ impl Render for VisualView {
             .flex()
             .flex_col()
             .gap_3()
-            .text_size(px(13.))
+            .text_size(px(15.))
             .text_color(content(1.))
             .child(
                 canvas(
@@ -1107,9 +1292,9 @@ impl Render for VisualView {
                     .rounded_md()
                     .border_1()
                     .border_color(color(&ThemeColor::Negative))
-                    .text_size(px(12.))
+                    .text_size(px(14.))
                     .text_color(color(&ThemeColor::Negative))
-                    .child(format!("Visual could not update: {error}"))
+                    .child(format!("Görsel güncellenemedi. {error}"))
             }))
             .child(
                 div()
@@ -1120,12 +1305,17 @@ impl Render for VisualView {
                     .flex_shrink_0()
                     .child(body),
             )
-            .children(inline.as_ref().filter(|c| !c.is_empty()).map(|caption| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(content(0.5))
-                    .child(caption.clone())
-            }))
+            .children(
+                inline
+                    .as_ref()
+                    .filter(|c| !showcase && !c.is_empty())
+                    .map(|caption| {
+                        div()
+                            .text_size(px(14.))
+                            .text_color(content(0.76))
+                            .child(caption.clone())
+                    }),
+            )
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                 if !event.dragging() {
                     this.slider_drag = None;
@@ -1171,6 +1361,14 @@ fn node_at<'a>(mut node: &'a Node, key: &str) -> Option<&'a Node> {
     for part in parts {
         let index = part.parse::<usize>().ok()?;
         node = match node {
+            Node::Showcase { items, .. } => {
+                let item = items.get(index / 2)?;
+                if index % 2 == 0 {
+                    &item.view
+                } else {
+                    item.details.as_ref()?
+                }
+            }
             Node::Column { children, .. }
             | Node::Row { children, .. }
             | Node::Grid { children, .. }
@@ -1259,11 +1457,11 @@ fn paint_label(
         cx,
     );
 }
-fn drawing(width: f32, height: f32, shapes: Vec<Shape>) -> AnyElement {
+fn drawing(width: f32, height: f32, shapes: Vec<Shape>, stage: Stage) -> AnyElement {
     div()
         .w_full()
         .aspect_ratio(width / height)
-        .max_h(px(height))
+        .max_h(px(stage.height(height)))
         .overflow_hidden()
         .child(
             canvas(

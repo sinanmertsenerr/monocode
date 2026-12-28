@@ -51,6 +51,26 @@
     row: (nodes, o) => layout("row", nodes, o),
     grid: (nodes, o) => layout("grid", nodes, o),
     card: (nodes, o) => layout("card", nodes, o),
+    // Only references leave this VM. The host never returns file data to a program.
+    file(path, o) {
+      o = options(o, ["poster", "line"]);
+      assert(typeof path === "string", "A file needs a local path");
+      return {kind: "file", path, poster: o.poster ?? null, line: o.line ?? 1};
+    },
+    code(source, o) {
+      o = options(o, ["language", "startLine"]);
+      return {kind: "code", source: text(source), language: o.language ?? "", start_line: o.startLine ?? 1};
+    },
+    showcase(items, o) {
+      o = options(o, ["selected", "compare"]);
+      assert(Array.isArray(items) && items.length >= 1 && items.length <= 8, "A showcase needs 1–8 items");
+      return {kind: "showcase", selected: o.selected ?? 0, compare: o.compare ?? (items.length > 1),
+        items: items.map(item => {
+          options(item, ["title", "summary", "view", "details"]);
+          return {title: text(item.title), summary: text(item.summary ?? ""), view: item.view,
+            details: typeof item.details === "string" ? api.text(item.details) : item.details ?? null};
+        })};
+    },
     text(value, o) {
       o = options(o, ["size", "color"]);
       return {kind: "text", text: text(value), size: o.size ?? "body", color: o.color ?? "ink"};

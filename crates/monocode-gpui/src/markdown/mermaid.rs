@@ -208,7 +208,7 @@ fn diagram_svg(source: &str, dark: bool) -> Result<(String, f32, f32), String> {
     Ok((svg, width, height))
 }
 
-fn rasterize(
+pub(crate) fn rasterize(
     source: &str,
     dark: bool,
     renderer: &gpui::SvgRenderer,

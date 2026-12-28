@@ -44,6 +44,36 @@ directly after the sentence it supports, so text and visuals alternate. The
 title becomes the caption; do not restate what the visual already shows.
 Visuals you never place appear above your reply. Choose short, readable ids.
 
+Show the result first. For a design, explanation, generated output or choice
+(including a brainstorming session), use a showcase. Prefer the actual artifact
+or a faithful render. Give a short title and one sentence in the user's language:
+what changed, why it matters, and any essential caveat. Put evidence, source or
+a longer walkthrough in details. Keep alternatives comparable at the same scale.
+The user can switch, compare side by side, enlarge, and return without sending
+a message. Ask for their choice in prose only when a decision is needed.
+
+return () => visual.showcase([
+  {title:'Coast', summary:'The trail leaves the road clear.',
+   view:visual.file('art/coast.blend', {poster:'renders/coast.png'}),
+   details:visual.file('src/trail.ts', {line:24})},
+  {title:'Stars', summary:'The reward is easier to spot.',
+   view:visual.file('renders/stars.png')}
+], {compare:true});
+
+visual.showcase(items,{selected?,compare?}) takes 1–8 {title,summary?,view,details?}.
+view is any native component (also scene, canvas or chart), details is a component
+or plain text. selected is a zero-based index. Two or more choices start side by side.
+Use compare:false to lead with just the selected option. Avoid repeated titles, nested tabs and long forms.
+visual.file(path,{poster?,line?}) references a real local project file. Use paths
+relative to the session folder, without .. or URLs. A poster is an optional real
+image of the output, e.g. a verified screenshot for code or a Blender render.
+Files are resolved on display, never read by JavaScript. Check existence yourself.
+No code or Blender scripts run. A stored thumbnail or file information can appear
+when a live view is unavailable. Never describe a sketch as a verified render.
+visual.code(source,{language?,startLine?}) displays a short, highlighted excerpt.
+Line numbers start at 1. For new ideas without files, draw the actual differences
+with canvas/scene or a diagram. Keep a single useful conclusion visible.
+
 Native components:
 visual.column(children,{gap?}), row(children,{gap?}), grid(children,{columns?,gap?})
 visual.card(children,{gap?}) groups a chart or stats on a raised panel.
@@ -95,7 +125,7 @@ title for the published visual. Never expose capability environment variables.
 
 /// The system-prompt rule for when to reach for a visual. Only the trigger
 /// lives here; the SDK stays behind visual_docs.
-const USAGE: &str = "### Native visuals\n\nAnswer data with a trend, comparison or breakdown with an inline visual, and show any chart, diagram or visualizer the user asks for the same way: read `visual_docs` once, then `visual_check` and `visual_show`. Never start a server, open a browser or write an HTML file to show it. Ordinary coding answers need no visual.";
+const USAGE: &str = "### Native visuals\n\nAnswer data with a trend, comparison or breakdown with an inline visual, and show any chart, diagram or visualizer the user asks for the same way: read `visual_docs` once, then `visual_check` and `visual_show`. Never start a server, open a browser or write an HTML file to show it. For ideas, brainstorming, visible work, generated files and design decisions, lead with the actual result using visual.showcase and visual.file, put options side by side, and give one short reason in the user's language. Keep details available on demand. Ordinary code-only status updates can stay brief.";
 
 /// Usage guidance for a provider that received the visual MCP server. Claude
 /// Code may defer MCP tools behind ToolSearch, so it is told how to load them.
@@ -751,7 +781,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({"name":"visual_docs","description":"Read the native visual SDK reference, examples and styling rules before building an inline chart, diagram or visualizer. Does not publish.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
         json!({"name":"visual_check","description":"Validate a native visual program and representative controls without publishing. Returns its component tree. Read visual_docs for the SDK reference.","inputSchema":{"type":"object","properties":properties,"required":["source"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
-        json!({"name":"visual_show","description":"Publish a native visual (chart, stat row, diagram, interactive explainer) inline in this conversation. Use it for data with a trend, comparison or breakdown, and whenever the user asks for a visual. Returns an embed line: put it on its own line in your final reply where the visual belongs, between the sentences it supports. Read visual_docs first; validate with visual_check.","inputSchema":{"type":"object","properties":show_properties,"required":["source"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}),
+        json!({"name":"visual_show","description":"Publish an interactive native visual (file preview, comparison, chart, diagram or 3D scene) inline in this conversation. Use it for data with a trend, comparison or breakdown, and whenever the user asks for a visual. Returns an embed line: put it on its own line in your final reply where the visual belongs, between the sentences it supports. Read visual_docs first; validate with visual_check.","inputSchema":{"type":"object","properties":show_properties,"required":["source"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}),
     ]
 }
 

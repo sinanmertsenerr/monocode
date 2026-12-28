@@ -4,6 +4,90 @@ use serde_json::json;
 fn runtime(source: &str) -> VisualRuntime {
     VisualRuntime::new(source).unwrap()
 }
+
+#[test]
+fn showcase_checks_all_views_and_dispatches_in_disclosed_content() {
+    let source = r#"
+        const s = visual.state({clicked:false});
+        return () => visual.showcase([
+          {title:'Sahil', summary:'Yolu açık bırakır.', view:visual.file('art/sahil.blend',{poster:'art/sahil.png'}),
+           details:visual.button(s.clicked?'Done':'Change',()=>{s.clicked=true})},
+          {title:'Kod', view:visual.code('let x = 1;', {language:'rust', startLine:17}),
+           details:visual.file('src/main.rs', {line:17})}
+        ], {compare:true, selected:1});
+    "#;
+    let mut vm = runtime(source);
+    let tree = serde_json::to_value(vm.render().unwrap()).unwrap();
+    assert_eq!(tree["items"][0]["view"]["poster"], "art/sahil.png");
+    assert_eq!(tree["items"][1]["view"]["start_line"], 17);
+    assert_eq!(tree["items"][1]["details"]["line"], 17);
+    assert_eq!(tree["compare"], true);
+    assert_eq!(tree["selected"], 1);
+    let updated = vm
+        .dispatch(
+            tree["items"][0]["details"]["handler"].as_str().unwrap(),
+            json!(null),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(updated).unwrap()["items"][0]["details"]["label"],
+        "Done"
+    );
+    assert!(check("return () => visual.showcase([{title:'X',view:visual.text('OK'),details:visual.button('Oops',()=>{throw Error('no')})}]);").is_err());
+}
+
+#[test]
+fn paired_models_count_primitive_costs_without_relaxing_mesh_or_sphere_limits() {
+    assert!(check(
+        r#"
+        const model=()=>visual.scene(Array.from({length:64},()=>visual.object({kind:'box'})));
+        return ()=>visual.showcase([{title:'A',view:model()},{title:'B',view:model()}]);
+    "#
+    )
+    .is_ok());
+    assert!(check(
+        "return ()=>visual.scene(Array.from({length:97},()=>visual.object({kind:'box'})))"
+    )
+    .is_err());
+    assert!(check(
+        "return ()=>visual.scene(Array.from({length:24},()=>visual.object({kind:'sphere'})))"
+    )
+    .is_err());
+    assert!(check("return ()=>visual.column(Array.from({length:2},()=>visual.scene(Array.from({length:96},()=>visual.object({kind:'cylinder'})))))").is_err());
+}
+
+#[test]
+fn multiple_alternatives_start_side_by_side_unless_focus_is_explicit() {
+    for (config, compare) in [("", true), (",{compare:false}", false)] {
+        let source=format!("return ()=>visual.showcase([{{title:'A',view:visual.text('a')}},{{title:'B',view:visual.text('b')}}]{config})");
+        assert!(
+            matches!(runtime(&source).render().unwrap(),Node::Showcase{compare:mode,..} if mode==compare)
+        );
+    }
+}
+
+#[test]
+fn showcase_bounds_hidden_nodes_and_rejects_untrusted_references() {
+    assert!(check("return () => visual.file('models/Martı 01.blend')").is_ok());
+    for source in [
+        "return () => visual.file('')",
+        "return () => visual.file('https://example.org/a.png')",
+        "return () => visual.file('file:///etc/passwd')",
+        "return () => visual.file('dir/../secret')",
+        "return () => visual.file('x',{poster:'../secret'})",
+        "return () => visual.file('x',{line:0})",
+        "return () => visual.code('a',{startLine:0})",
+        "return () => visual.showcase([])",
+        "return () => visual.showcase([{title:'',view:visual.text('x')}])",
+        "return () => visual.showcase([{title:'x',view:visual.text('x')}],{selected:1})",
+        "return () => visual.showcase([{title:'x',view:visual.text('x'),details:visual.canvas([],{height:99999})}])",
+        "return () => visual.showcase(Array(9).fill({title:'x',view:visual.text('x')}))",
+        "return () => visual.column(Array(17).fill(visual.file('foo')))",
+        "return () => ({kind:'file',path:'..\\\\secrets',line:1,poster:null})",
+    ] {
+        assert!(check(source).is_err(), "accepted {source}");
+    }
+}
 fn button(node: &Node) -> &str {
     match node {
         Node::Button { handler, .. } => handler,

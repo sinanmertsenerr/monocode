@@ -773,7 +773,7 @@ pub(crate) struct TranscriptView {
     source: Vec<Row>,
     source_bytes: usize,
     attachment_images: HashMap<String, gpui::Entity<attachments::Photo>>,
-    visuals: HashMap<usize, visuals::CachedVisual>,
+    visuals: HashMap<(usize, usize), visuals::CachedVisual>,
     /// Visual ids the answers place in their prose.
     placed: HashSet<String>,
     /// Placed visuals by id: their message's start and document.
@@ -3346,10 +3346,10 @@ impl TranscriptView {
             }
             self.source_bytes = self.source_bytes.saturating_add(bytes);
         }
-        self.visuals.retain(|&start, _| {
+        self.visuals.retain(|&(at, _), _| {
             self.source
-                .get(start)
-                .is_some_and(|row| row.role == "visual")
+                .get(at)
+                .is_some_and(|row| matches!(row.role.as_str(), "visual" | "assistant"))
         });
         if start == 0 {
             self.placed.clear();
@@ -3752,7 +3752,9 @@ impl TranscriptView {
                 git_card = self.git_card(turn, turn_end, final_answer);
                 git_live_shown = false;
             }
+            let delivered = role == "assistant" && visuals::delivered_media(&text);
             let folded = self.fold_work
+                && !delivered
                 && !is_prompt
                 && !activity.pinned.contains(&at)
                 && has_work
@@ -3996,7 +3998,7 @@ impl TranscriptView {
                 }
             } else if self.mono
                 && (matches!(role.as_str(), "tool" | "reasoning")
-                    || (role == "assistant" && self.mono_prose_hidden(at)))
+                    || (role == "assistant" && !delivered && self.mono_prose_hidden(at)))
             {
                 // groupMonoTurnItems: the header carries the process, and the
                 // prose said while working stays in the activity trail.
@@ -4179,6 +4181,7 @@ impl TranscriptView {
                     && has_work
                     && ready
                     && role != "visual"
+                    && !delivered
                     && !activity.pinned.contains(&at)
                     && final_answer.is_some_and(|answer| at < answer)
                     && !matches!(row.body, Body::WorkLine { .. });
@@ -5250,9 +5253,8 @@ impl TranscriptView {
         let nested_phase = row.in_phase();
         let thought_header = matches!(row.body, Body::Reasoning);
         let attachments = message.attachments.clone();
-        // A Mono's chat shows sent images above the bubble, like photos in a
-        // messaging app; only other files stay inside it.
-        let (photos, bubble_files) = if user && first && self.mono {
+        // Show sent images whole above the chat bubble. Only other files stay inside it.
+        let (photos, bubble_files) = if user && first && (self.mono || self.chat_layout) {
             attachments::split_photos(&attachments)
         } else {
             (Vec::new(), attachments.to_vec())
@@ -5738,12 +5740,25 @@ impl TranscriptView {
                     .into_any_element()
             }
             Body::Markdown(ref md) => {
+                // Resolve the original Markdown before the text renderer rewrites links.
+                let files = if !reasoning
+                    && self
+                        .file_link_base
+                        .as_deref()
+                        .is_some_and(|p| !p.starts_with("remote://"))
+                {
+                    visuals::media_references(md)
+                } else {
+                    None
+                };
                 let prepared = self.markdown_cache.get(row.key, md);
                 let md = &prepared.row;
                 let body = if let Part::Code { fence, lines } = &md.part {
                     self.code(fence.clone(), lines.clone(), ix, cx)
                 } else if let Part::Visual { id, caption } = &md.part {
                     self.placed_visual(id, caption, cx)
+                } else if let Some(files) = files {
+                    self.media_row(row.key, files, cx)
                 } else {
                     let table_scroll = match &md.part {
                         Part::Table { chunk, .. } => Some(self.horizontal_scroll(row.key, *chunk)),

@@ -306,9 +306,7 @@ fn retention(
 ) -> Option<Retention> {
     // Attachments and moving rows resize without a source patch. Drafts and
     // queued messages have no message.
-    let Some(message) = messages.get(row.message) else {
-        return None;
-    };
+    let message = messages.get(row.message)?;
     if motions.contains_key(&row.key) || !message.attachments.is_empty() {
         return None;
     }
@@ -320,6 +318,8 @@ fn retention(
         return None;
     }
     match &row.body {
+        // Media and visual controls change height without a Markdown edit.
+        Body::Markdown(md) if visuals::dynamic_row(md) => None,
         Body::Markdown(_) if !row.in_phase() => Some(Retention::Content),
         // Prompt link chips read a process-wide GitHub metadata cache that can
         // resolve from another session without notifying this transcript.

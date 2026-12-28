@@ -7,11 +7,160 @@ use monocode_core::visual::VisualDocument;
 // keep one interpreter alive for every visual that has ever been painted.
 const RETAINED_VISUALS: usize = 8;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MediaRef {
+    title: String,
+    path: String,
+    line: usize,
+}
+
+#[derive(PartialEq, Eq)]
+enum Source {
+    Program(Arc<VisualDocument>),
+    Files(Vec<MediaRef>),
+}
+
+fn media_target(run: &crate::markdown_model::InlineRun) -> bool {
+    if run.style.image {
+        return true;
+    }
+    let Some(url) = run.style.link.as_deref() else {
+        return false;
+    };
+    // Existing prose links, including ordinary links to source files, stay links.
+    let Some((_, ext)) = url.rsplit_once('.') else {
+        return false;
+    };
+    crate::visuals::media_extension(ext)
+}
+
+pub(super) fn dynamic_row(md: &MarkdownRow) -> bool {
+    match &md.part {
+        Part::Visual { .. } => true,
+        Part::Text { runs, heading: 0 } => runs.iter().any(media_target),
+        _ => false,
+    }
+}
+
+/// Group a paragraph of standalone media into a single native comparison.
+/// Never fetch a web resource or erase explanatory prose or inline links.
+pub(super) fn media_references(md: &MarkdownRow) -> Option<Vec<MediaRef>> {
+    let Part::Text { runs, heading: 0 } = &md.part else {
+        return None;
+    };
+    let mut files: Vec<MediaRef> = vec![];
+    let mut previous = None;
+    for run in runs {
+        if run.style.link.is_none() && matches!(run.text.trim(), "" | "·" | "|") {
+            continue;
+        }
+        if !media_target(run) {
+            return None;
+        }
+        let url = run.style.link.as_deref()?;
+        if previous == Some(run.style.link_id) {
+            files.last_mut()?.title.push_str(&run.text);
+            continue;
+        }
+        let local = url.strip_prefix("file://").unwrap_or(url);
+        if (url.starts_with("file://") && !std::path::Path::new(local).is_absolute())
+            || local.contains("://")
+            || local.starts_with("//")
+            || local.starts_with('#')
+            || local.split(['/', '\\']).any(|p| p == "..")
+            || files.len() >= 8
+        {
+            return None;
+        }
+        let (path, location) = crate::file_editor::file_location(url, "");
+        monocode_core::visual::validate_file_reference(&path).ok()?;
+        previous = Some(run.style.link_id);
+        files.push(MediaRef {
+            title: run.text.clone(),
+            path,
+            line: location.map_or(1, |v| v.0.max(1)),
+        });
+    }
+    if files.is_empty()
+        || files
+            .iter()
+            .any(|file| file.title.trim().is_empty() || file.title.len() > 256)
+    {
+        return None;
+    }
+    if files.len() > 1 && files.iter().all(|file| file.title == "Üretilen görsel") {
+        for (index, file) in files.iter_mut().enumerate() {
+            file.title = format!("Görsel {}", index + 1);
+        }
+    }
+    Some(files)
+}
+
+/// Standalone files are deliverables even when tool calls follow. Keep the
+/// ordinary progress commentary folded. Avoid parsing ordinary turns twice.
+pub(super) fn delivered_media(text: &str) -> bool {
+    let text = text.trim();
+    if !text.starts_with("![") || !text.ends_with(')') || text.len() > 40 * 1024 {
+        return false;
+    }
+    let parsed = crate::markdown_model::parse_full(text);
+    !parsed.blocks.is_empty()
+        && parsed.blocks.iter().all(|block| {
+            let rows = markdown::rows(&block.block);
+            !rows.is_empty() && rows.iter().all(|row| media_references(row).is_some())
+        })
+}
+
+impl Source {
+    fn view(&self, cx: &mut Context<VisualView>) -> VisualView {
+        use monocode_core::visual::{Node, ShowcaseItem};
+        match self {
+            Self::Program(document) => VisualView::new((**document).clone(), cx),
+            Self::Files(files) => {
+                let items = files
+                    .iter()
+                    .map(|file| ShowcaseItem {
+                        title: file.title.clone(),
+                        summary: String::new(),
+                        view: Node::File {
+                            path: file.path.clone(),
+                            poster: None,
+                            line: file.line,
+                        },
+                        details: None,
+                    })
+                    .collect();
+                VisualView::media(
+                    Node::Showcase {
+                        items,
+                        selected: 0,
+                        compare: files.len() > 1,
+                    },
+                    cx,
+                )
+            }
+        }
+    }
+}
+
 pub(super) struct CachedVisual {
-    document: Arc<VisualDocument>,
+    document: Source,
     view: gpui::Entity<VisualView>,
+    attached: Arc<[std::path::PathBuf]>,
+    media_bytes: std::rc::Rc<std::cell::Cell<usize>>,
     touched: Instant,
     _changes: gpui::Subscription,
+}
+
+impl CachedVisual {
+    pub(super) fn weight(&self) -> usize {
+        let interpreter = if matches!(self.document, Source::Program(_)) {
+            monocode_core::visual::MEMORY_LIMIT_BYTES
+        } else {
+            0
+        };
+        interpreter.saturating_add(self.media_bytes.get())
+    }
 }
 
 /// Collects the visual ids an answer places with `![caption](visual:id)`.
@@ -30,15 +179,14 @@ pub(crate) fn placements(text: &str, out: &mut HashSet<String>) {
 impl TranscriptView {
     fn visual_view(
         &mut self,
-        message: usize,
-        document: Arc<VisualDocument>,
+        message: (usize, usize),
+        document: Source,
         cx: &mut Context<Self>,
     ) -> gpui::Entity<VisualView> {
-        let unchanged = self.visuals.get(&message).is_some_and(|cached| {
-            cached.document.id == document.id
-                && cached.document.title == document.title
-                && cached.document.source == document.source
-        });
+        let unchanged = self
+            .visuals
+            .get(&message)
+            .is_some_and(|cached| cached.document == document);
         if !unchanged {
             self.visuals.remove(&message);
             if self.visuals.len() >= RETAINED_VISUALS
@@ -50,7 +198,30 @@ impl TranscriptView {
             {
                 self.visuals.remove(&oldest);
             }
-            let view = cx.new(|cx| VisualView::new((*document).clone(), cx));
+            // Use only real manifests preceding this result, never a path
+            // written into prompt prose or a message from a future turn.
+            let attached = self
+                .messages
+                .iter()
+                .rev()
+                .filter(|msg| {
+                    msg.start < message.0 && msg.role == "user" && !msg.attachments.is_empty()
+                })
+                .filter(|msg| {
+                    self.source[msg.start + 1..]
+                        .iter()
+                        .find(|row| row.first)
+                        .is_some_and(|row| row.role == monocode_core::transcript::attachments::ROLE)
+                })
+                .flat_map(|msg| {
+                    msg.attachments
+                        .iter()
+                        .filter_map(attachments::Attachment::local_path)
+                })
+                .take(128)
+                .cloned()
+                .collect();
+            let view = cx.new(|cx| document.view(cx));
             let changes = cx.subscribe(&view, |this, _, _: &VisualChanged, cx| {
                 this.remeasure_visual_rows();
                 this.list
@@ -61,7 +232,9 @@ impl TranscriptView {
                 message,
                 CachedVisual {
                     document,
+                    media_bytes: view.read(cx).media_bytes.clone(),
                     view,
+                    attached,
                     touched: Instant::now(),
                     _changes: changes,
                 },
@@ -69,7 +242,26 @@ impl TranscriptView {
         }
         let cached = self.visuals.get_mut(&message).unwrap();
         cached.touched = Instant::now();
-        cached.view.clone()
+        let view = cached.view.clone();
+        let base = self.file_link_base.as_deref();
+        view.update(cx, |view, cx| {
+            view.set_scope(base, cached.attached.clone(), cx)
+        });
+        view
+    }
+
+    pub(super) fn media_row(
+        &mut self,
+        key: (usize, usize),
+        files: Vec<MediaRef>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .w_full()
+            .min_w_0()
+            .py_2()
+            .child(self.visual_view(key, Source::Files(files), cx))
+            .into_any_element()
     }
 
     /// A visual's own row, for one no answer placed in its prose.
@@ -79,7 +271,7 @@ impl TranscriptView {
         document: Arc<VisualDocument>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let view = self.visual_view(message, document, cx);
+        let view = self.visual_view((message, 0), Source::Program(document), cx);
         view.update(cx, |view, cx| view.set_inline(None, cx));
         div()
             .w_full()
@@ -145,7 +337,7 @@ impl TranscriptView {
                 )
                 .into_any_element();
         };
-        let view = self.visual_view(message, document, cx);
+        let view = self.visual_view((message, 0), Source::Program(document), cx);
         let caption = caption.to_owned();
         view.update(cx, |view, cx| view.set_inline(Some(caption), cx));
         div()
@@ -162,7 +354,7 @@ impl TranscriptView {
         for ix in 0..self.rows.len() {
             let visual = match &self.rows[ix].body {
                 Body::Visual(_) => true,
-                Body::Markdown(md) => matches!(md.part, markdown::Part::Visual { .. }),
+                Body::Markdown(md) => dynamic_row(md),
                 _ => false,
             };
             if visual {
@@ -250,13 +442,92 @@ mod tests {
                 assert!(view.visuals.len() <= RETAINED_VISUALS);
             }
             assert_eq!(view.visuals.len(), RETAINED_VISUALS);
-            assert!(!view.visuals.contains_key(&0));
+            assert!(!view.visuals.contains_key(&(0, 0)));
             assert_eq!(
                 view.history_weight() - initial,
                 RETAINED_VISUALS * monocode_core::visual::MEMORY_LIMIT_BYTES,
             );
             view.replace_history(Vec::new(), cx);
             assert!(view.visuals.is_empty());
+        });
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    fn parse(text: &str) -> Option<Vec<MediaRef>> {
+        let parsed = crate::markdown_model::parse_full(text);
+        let rows = markdown::rows(&parsed.blocks[0].block);
+        media_references(&rows[0])
+    }
+
+    #[test]
+    fn standalone_local_images_become_comparable_without_swallowing_text_or_remote_links() {
+        let refs = parse("![Martı](<art/Martı (1) %233.png>)\n![Yıldız](art/star.png)").unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].title, "Martı");
+        assert_eq!(refs[0].path, "art/Martı (1) #3.png");
+        assert_eq!(refs[1].path, "art/star.png");
+        assert_eq!(parse("![](hero.png)").unwrap()[0].title, "hero.png");
+        assert_eq!(parse("![Kaynak](src/Main.rs#L42)").unwrap()[0].line, 42);
+        assert_eq!(parse("[Bir](a.png) · [İki](b.webp)").unwrap().len(), 2);
+        let generated = parse("![Üretilen görsel](<a.png>)\n![Üretilen görsel](<b.png>)").unwrap();
+        assert_eq!(generated[1].title, "Görsel 2");
+        for ext in [
+            "blend", "STL", "gltf", "pages", "heif", "mmd", "CSV", "psd", "tif", "aiff", "mp4",
+        ] {
+            assert!(parse(&format!("[İncele](demo.{ext})")).is_some(), "{ext}");
+        }
+        for message in [
+            "![URL](https://example.com/demo.png)",
+            "![Visual](visual:demo)",
+            "[code](src/main.rs)",
+            "[file](a.png) ardından açıklama",
+            "![remote](remote://host/file.png)",
+            "![host](file://host/image.jpg)",
+            "![](<../secret.txt>)",
+            "![image](data:image/png,AA)",
+            "![bad](streamdown:incomplete-link)",
+        ] {
+            assert!(parse(message).is_none(), "{message}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod delivered_files {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn row(role: &str, text: &str) -> Row {
+        Row {
+            role: role.into(),
+            text: text.into(),
+            first: true,
+            sent_at: None,
+        }
+    }
+
+    #[gpui::test]
+    fn a_generated_artifact_remains_visible_when_later_work_folds(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| TranscriptView::new());
+        let tool = serde_json::to_string(&ToolCall::new("build", "Build")).unwrap();
+        let rows = vec![
+            row("user", "Bir görsel hazırla."),
+            row("assistant", "Dosyaları inceliyorum."),
+            row("tool", &tool),
+            row("assistant", "![Üretilen görsel](<art/hero.png>)"),
+            row("tool", &tool),
+            row("assistant", "Sahildeki iz daha belirgin."),
+        ];
+        entity.update(cx,|view,cx|{
+            view.file_link_base=Some(env!("CARGO_MANIFEST_DIR").into());
+            view.replace_history(rows,cx);
+            for reveal in view.reveals.values_mut(){reveal.settle(Instant::now());}
+            view.rebuild(0,cx);
+            assert!(view.rows.iter().any(|r|!r.work && matches!(&r.body,Body::Markdown(md) if media_references(md).is_some())));
+            assert!(!view.rows.iter().any(|r|matches!(&r.body,Body::Markdown(md) if markdown::row_text(md)=="Dosyaları inceliyorum.")));
         });
     }
 }

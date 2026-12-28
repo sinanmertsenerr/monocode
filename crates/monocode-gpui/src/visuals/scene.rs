@@ -1,4 +1,4 @@
-//! Small perspective scene renderer. Geometry stays in Rust and paints through GPUI paths.
+//! Perspective projection shared by the depth buffer and native GPUI paths.
 use monocode_core::visual::{Camera, Geometry, SceneObject, ThemeColor};
 
 type Vec3 = [f32; 3];
@@ -59,6 +59,7 @@ impl Default for Orbit {
 }
 
 pub(super) struct Face {
+    pub inv_z: [f32; 4],
     pub points: Vec<[f32; 2]>,
     pub depth: f32,
     pub color: ThemeColor,
@@ -301,7 +302,12 @@ pub(super) fn project(
                 continue;
             }
             let depth = points.iter().map(|p| lens.depth(*p)).sum::<f32>() / points.len() as f32;
+            let mut inv_z = [0.; 4];
+            for (slot, p) in inv_z.iter_mut().zip(&points) {
+                *slot = lens.depth(*p).max(0.01).recip();
+            }
             faces.push(Face {
+                inv_z,
                 points: points.iter().map(|p| lens.project(*p)).collect(),
                 depth,
                 color: object.color,
@@ -412,5 +418,36 @@ mod tests {
                 .flat_map(|p| lens.project(p))
                 .all(|n| n.is_finite())
         );
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    #[test]
+    fn overlapping_triangles_switch_visibility_per_pixel_independent_of_draw_order() {
+        let triangle = |color, z| Face {
+            points: vec![[0., 0.], [80., 0.], [0., 80.]],
+            depth: 5.,
+            inv_z: z,
+            color,
+            light: 1.,
+        };
+        let mut projection = Projection {
+            faces: vec![
+                triangle(ThemeColor::Negative, [1., 0.2, 1., 0.]),
+                triangle(ThemeColor::Positive, [0.2, 1., 0.2, 0.]),
+            ],
+            strokes: Vec::new(),
+            order: Vec::new(),
+        };
+        let raster = projection.raster([80., 80.], 1.).unwrap();
+        let pixels = raster.as_bytes(0).unwrap();
+        let at = |x: usize| &pixels[(80 * 4 + x) * 4..][..4];
+        assert!(at(5)[2] > at(5)[1]);
+        assert!(at(60)[1] > at(60)[2]);
+        projection.faces.reverse();
+        let reversed = projection.raster([80., 80.], 1.).unwrap();
+        assert_eq!(reversed.as_bytes(0).unwrap(), pixels);
     }
 }

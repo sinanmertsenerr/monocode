@@ -96,3 +96,53 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     assert!(visual.debug_bounds("image-lightbox").is_none());
     std::fs::remove_file(path).unwrap();
 }
+
+#[gpui::test]
+fn delivered_image_opens_full_size_and_returns_to_the_same_pair(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        crate::image_lightbox::bind(cx);
+        cx.set_reduce_motion(true)
+    });
+    let (window, _, active) = super::tests::window(cx);
+    let v = &mut VisualTestContext::from_window(window.into(), cx);
+    v.simulate_window_resize(window.into(), gpui::size(px(1280.), px(920.)));
+    window
+        .update(v, |shell, _, cx| {
+            let transcript = shell.sessions[&active].update(cx, |session, cx| {
+                session.summary.has_messages = true;
+                session.summary.cwd = env!("CARGO_MANIFEST_DIR").into();
+                cx.notify();
+                session.transcript.clone()
+            });
+            transcript.update(cx, |view, cx| {
+                view.file_link_base = Some(env!("CARGO_MANIFEST_DIR").into());
+                let rows = vec![monocode_core::transcript::Row {
+                    role: "assistant".into(),
+                    first: true,
+                    sent_at: None,
+                    text: "![Simge](assets/monocode.png)\n![Klasör](assets/folder.svg)".into(),
+                }];
+                view.replace_history(rows, cx);
+            });
+        })
+        .unwrap();
+    v.run_until_parked();
+    v.refresh().unwrap();
+    v.run_until_parked();
+    let photo = v
+        .debug_bounds("visual-picture-root/0")
+        .expect("saved file should be decoded");
+    let other = v
+        .debug_bounds("visual-picture-root/2")
+        .expect("second comparison file");
+    assert!(photo.right() < other.left());
+    v.simulate_click(photo.center(), Default::default());
+    v.run_until_parked();
+    assert!(v.debug_bounds("image-lightbox").is_some());
+    assert!(v.debug_bounds("lightbox-image").is_some());
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(v.debug_bounds("image-lightbox").is_none());
+    assert_eq!(v.debug_bounds("visual-picture-root/0"), Some(photo));
+    assert_eq!(v.debug_bounds("visual-picture-root/2"), Some(other));
+}

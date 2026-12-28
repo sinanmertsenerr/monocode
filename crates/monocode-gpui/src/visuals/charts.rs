@@ -3,7 +3,7 @@
 use super::{
     color,
     dither::{
-        Align, CELL, Curve, Grid, Label, Motion, Scale, compact, crosshair, glow, glowing_line,
+        Align, CELL, Curve, Grid, Label, Motion, Scale, compact, crosshair, glowing_line,
         hoverable, inked, marker, pointer, readout, swatch,
     },
 };
@@ -16,7 +16,7 @@ use monocode_core::visual::{ChartKind, Series, Slice, ThemeColor};
 
 /// Axis type: the shared mono caption.
 fn axis() -> Label {
-    Label::mono(10., content(0.45))
+    Label::mono(12., content(0.76))
 }
 
 fn faint(color: Hsla, alpha: f32) -> Hsla {
@@ -74,9 +74,9 @@ pub(super) fn chart(
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(11.))
+                    .text_size(px(13.))
                     .font_family(crate::fonts::mono())
-                    .text_color(content(0.6))
+                    .text_color(content(0.78))
                     .child(swatch(color(&s.color)))
                     .child(s.label.clone())
             }))
@@ -505,7 +505,7 @@ pub(super) fn delta(text: &str, lower_is_better: bool) -> AnyElement {
         .items_center()
         .gap_1()
         .flex_shrink_0()
-        .text_size(px(12.))
+        .text_size(px(14.))
         .font_family(crate::fonts::mono())
         .text_color(tone)
         .child(if down { "▼" } else { "▲" })
@@ -679,7 +679,7 @@ pub(super) fn donut(
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(12.))
+                .text_size(px(14.))
                 .child(swatch(color(&s.color)))
                 .child(
                     div()
@@ -962,51 +962,29 @@ pub(super) fn heatmap(
         .into_any_element()
 }
 
-/// A dithered progress bar with a solid head.
+/// An immediate, solid fill with the exact value visible below.
 pub(super) fn progress(
     label: String,
     value: f64,
     max: f64,
     detail: Option<String>,
     token: ThemeColor,
-    motion: Motion,
+    _motion: Motion,
 ) -> AnyElement {
     let ratio = (value / max).clamp(0., 1.) as f32;
-    let bar = canvas(
-        |_, _, _| {},
-        move |bounds, _, window, cx| {
-            let tint = color(&token);
-            let track = faint(tint, 0.14);
-            let grid = Grid::new(bounds.origin, bounds.size.width.as_f32(), 3. * CELL);
-            let grow = motion.at(0., 800., window, cx);
-            let head = (grid.cols as f32 * ratio * grow).round() as i32;
-            if head > 0 {
-                glow(
-                    window,
-                    Bounds::new(
-                        grid.origin,
-                        gpui::size(px(head as f32 * CELL), px(3. * CELL)),
-                    ),
-                    tint,
-                    0.3,
-                );
-            }
-            grid.paint(window, |col, row| {
-                if col >= head {
-                    return Some(track);
-                }
-                // A comet: sparse at the start, solid at the head.
-                let tone = 0.3 + 0.7 * (col as f32 / head.max(1) as f32).powf(1.5);
-                Some(if col >= head - 3 || inked(col, row, tone) {
-                    tint
-                } else {
-                    track
-                })
-            });
-        },
-    )
-    .w_full()
-    .h(px(3. * CELL));
+    let tint = color(&token);
+    let bar = div()
+        .w_full()
+        .h(px(10.))
+        .rounded_full()
+        .bg(faint(tint, 0.16))
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(ratio))
+                .bg(tint)
+                .rounded_full(),
+        );
     div()
         .w_full()
         .flex()
@@ -1028,13 +1006,13 @@ pub(super) fn progress(
                 .child(
                     div()
                         .font_family(crate::fonts::mono())
-                        .text_size(px(12.))
-                        .text_color(content(0.55))
+                        .text_size(px(14.))
+                        .text_color(content(0.76))
                         .child(format!("{:.0}%", ratio * 100.)),
                 ),
         )
         .child(bar)
-        .children(detail.map(|d| div().text_size(px(12.)).text_color(content(0.55)).child(d)))
+        .children(detail.map(|d| div().text_size(px(14.)).text_color(content(0.76)).child(d)))
         .into_any_element()
 }
 

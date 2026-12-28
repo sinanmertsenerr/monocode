@@ -411,3 +411,266 @@ fn width_changes_emit_row_remeasure_events(cx: &mut TestAppContext) {
         "Responsive width changes must also remeasure the transcript row"
     );
 }
+
+#[gpui::test]
+fn showcase_focus_compare_resize_and_disclose_keep_the_selected_option(cx: &mut TestAppContext) {
+    let window=cx.update(|cx|cx.open_window(Default::default(),|_,cx|cx.new(|cx|VisualView::new(document(r#"
+        const s=visual.state({count:0});
+        return ()=>visual.showcase([
+            {title:'Martı', summary:'Sahile uyuyor.',view:visual.text('M')},
+            {title:'Yıldız',view:visual.text('Y'),details:visual.button('More '+s.count,()=>{s.count++})}
+        ],{compare:false});"#),cx))).unwrap());
+    let v = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    v.simulate_window_resize(window.into(), size(px(780.), px(720.)));
+    v.run_until_parked();
+    let click = |v: &mut gpui::VisualTestContext, id: &'static str| {
+        let center = v
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("Missing {id}"))
+            .center();
+        v.simulate_click(center, Default::default());
+        v.run_until_parked();
+    };
+    assert!(v.debug_bounds("show-root-item-0").is_some());
+    assert!(v.debug_bounds("show-root-item-1").is_none());
+    click(v, "show-root-compare");
+    let a = v.debug_bounds("show-root-item-0").unwrap();
+    let b = v.debug_bounds("show-root-item-1").unwrap();
+    assert_eq!(a.top(), b.top());
+    assert!(a.right() < b.left());
+    assert!((a.size.width - b.size.width).abs() <= px(1.));
+    click(v, "show-root-zoom-1");
+    assert!(v.debug_bounds("show-root-item-0").is_none());
+    assert!(v.debug_bounds("visual-button-root/3").is_none());
+    click(v, "show-root-details-1");
+    click(v, "visual-button-root/3");
+    window.update(v,|view,_,_|{
+        assert!(view.error.is_none());
+        assert!(matches!(node_at(view.tree.as_ref().unwrap(),"root/3"),Some(Node::Button{label,..}) if label=="More 1"));
+    }).unwrap();
+    click(v, "show-root-compare");
+    v.simulate_window_resize(window.into(), size(px(340.), px(760.)));
+    v.refresh().unwrap();
+    v.run_until_parked();
+    let a = v.debug_bounds("show-root-item-0").unwrap();
+    let b = v.debug_bounds("show-root-item-1").unwrap();
+    assert!(a.bottom() < b.top(), "{a:?} {b:?}");
+    assert!(a.right() <= px(340.) && b.right() <= px(340.));
+    click(v, "show-root-zoom-1");
+    assert!(v.debug_bounds("visual-button-root/3").is_some());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "Requires a Metal device"]
+fn showcase_headless_native_frames() {
+    use std::sync::Arc;
+    struct Frame(gpui::Entity<VisualView>);
+    impl Render for Frame {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .p_3()
+                .bg(gpui::rgb(0x131820))
+                .child(self.0.clone())
+        }
+    }
+    // Pin the same camera and scale. Only the delivery box changes.
+    let example = r#"
+        const box=(position,scale,color)=>visual.object({kind:'box'},{position,scale,color});
+        function cart(tall){
+            const paint=tall?'positive':'series3', roof=tall?1.1:.69;
+            const parts=[
+                box([0,-.34,0],[2.8,.36,1.25],'warning'),
+                box([.86,.02,0],[.91,.4,1.17],'warning'),
+                box([.84,.28,0],[.82,.42,1.15],'series6'),
+                box([.84,.53,0],[.93,.10,1.21],'warning'),
+                box([1.29,-.04,0],[.26,.23,1.15],'warning'),
+                box([1.4,-.36,0],[.16,.12,1.26],'ink'),
+                box([1.42,-.17,0],[.06,.13,.51],'series6'),
+                box([-.5,(roof-.16)/2,0],[1.69,roof+.16,1.22],paint),
+                box([-.5,roof,0],[1.76,.08,1.29],paint)
+            ];
+            for(const side of [-1,1]){
+                parts.push(box([1.43,-.13,.43*side],[.05,.15,.2],'ink'),
+                    box([1.21,.28,.56*side],[.065,.42,.065],'warning'),
+                    box([.57,.28,.56*side],[.07,.42,.06],'warning'),
+                    box([.68,-.02,.598*side],[.17,.055,.035],'ink'),
+                    box([-.5,.21,.62*side],[.73,.39,.03],'ink'),
+                    box([-.5,.21,.64*side],[.49,.23,.03],paint),
+                    box([-.5,.21,.66*side],[.21,.09,.02],'ink'));
+                for(const x of [-.89,.87]){
+                    for (const [offset,diameter,tone] of [[.62,.63,'muted'],[.745,.37,'series6'],[.765,.18,'ink']]){
+                        parts.push(visual.object({kind:'cylinder'},{position:[x,-.52,offset*side],
+                            rotation:[1.5708,0,0],scale:[diameter,offset===.62?.24:.042,diameter],color:tone}));
+                    }
+                }
+            }
+            return visual.scene(parts,{height:222,camera:{eye:[3.25,1.65,5.1],target:[0,.05,0],fov:30}});
+        }
+        return ()=>visual.showcase([
+          {title:'Kısa kasa',summary:'Alçak geçitlere sığar.',view:cart(false),details:visual.code('const height = 0.85;', {language:'js'})},
+          {title:'Yüksek kasa',summary:'Daha büyük paketler sığar.',view:cart(true),details:visual.code('const height = 1.26;', {language:'js'})}
+        ],{compare:true});
+    "#;
+    let files = r#"return ()=>visual.showcase([
+      {title:"Uygulama simgesi", summary:"PNG dosyası kırpılmadan görünür.", view:visual.file("assets/monocode.png")},
+      {title:"Kaydırıcının kodu",summary:"Sınırlar ve adım boyu burada.",view:visual.file("src/visuals.rs",{line:LINE})}
+    ],{compare:true});"#;
+    let line = include_str!("../visuals.rs")
+        .lines()
+        .position(|s| s.starts_with("struct SliderDrag"))
+        .unwrap()
+        + 1;
+    let files = files.replace("line:LINE", &format!("line:{line}"));
+    // Match the example's baseline and distinguish it from its one-letter bonus.
+    let budget = r#"
+        return ()=>visual.showcase([{
+          title:"Dört efekt 1.600 altın tutuyor.",
+          summary:"Efektleri çıkarırsan elinde 4.225 altın kalır.",
+          view:visual.column([
+            visual.stat("Dört efektten sonra kalan","2.625 altın",{color:"positive"}),
+            visual.progress("Harcanan pay",2760,{max:5385,detail:"5.385 altının 2.760’ı harcandı."})
+          ]),
+          details:visual.table(["Kalem","Altın"],[["Temel gelir","5.360"],["Acele bonusu","25"],["Diğer harcamalar","1.160"],["Efektler","1.600"]])
+        }]);"#;
+    for (name, width, height, source, light) in [
+        ("wide", 820., 488., example, false),
+        ("narrow", 352., 888., example, false),
+        ("light", 820., 488., example, true),
+        ("files", 840., 416., files.as_str(), false),
+        ("budget", 620., 370., budget, false),
+    ] {
+        let mut cx = gpui::HeadlessAppContext::with_platform(
+            Arc::new(gpui_apple::AppleTextSystem::new()),
+            Arc::new(crate::assets::Assets),
+            || {
+                Ok(Some(Box::new(
+                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                )))
+            },
+        );
+        let window = cx
+            .open_window(size(px(width), px(height)), |_, cx| {
+                let prefs = crate::settings::Preferences {
+                    theme: if light { "light".into() } else { "dark".into() },
+                    ..Default::default()
+                };
+                crate::theme::configure_project(
+                    &prefs,
+                    None,
+                    light,
+                    crate::theme::WindowSurface {
+                        photo: true,
+                        glass: true,
+                    },
+                    false,
+                );
+                assert_eq!(surface().a, 1.);
+                let view = cx.new(|cx| {
+                    let mut view = VisualView::new(document(source), cx);
+                    assert!(view.error.is_none(), "{:?}", view.error);
+                    view.set_root(Some(env!("CARGO_MANIFEST_DIR")), cx);
+                    view.set_inline(
+                        Some(
+                            match name {
+                                "files" => "Dosyalar sohbette nasıl görünüyor?",
+                                "budget" => "Dört efekti de alırsam ne kalır?",
+                                _ => "Hangi kasa teslimat için daha uygun?",
+                            }
+                            .into(),
+                        ),
+                        cx,
+                    );
+                    view
+                });
+                cx.new(|_| Frame(view))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, w, cx| {
+                w.refresh();
+                w.draw(cx).clear(cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        let frame = cx.capture_screenshot(window.into()).unwrap();
+        let scale = cx
+            .update_window(window.into(), |_, w, _| w.scale_factor())
+            .unwrap();
+        assert_eq!(
+            frame.dimensions(),
+            ((width * scale) as u32, (height * scale) as u32)
+        );
+        if let Some(folder) = std::env::var_os("MONOCODE_VISUAL_TEST_DIR") {
+            frame
+                .save(std::path::PathBuf::from(folder).join(format!("{name}.png")))
+                .unwrap();
+        }
+        assert!(
+            frame
+                .pixels()
+                .filter(|p| p.0[0].abs_diff(p.0[1]) > 50)
+                .count()
+                > 100,
+            "{name} must contain the preview"
+        );
+    }
+}
+
+#[gpui::test]
+fn side_by_side_orbit_and_reset_survive_focus(cx: &mut TestAppContext) {
+    let window=cx.update(|cx|cx.open_window(Default::default(),|_,cx|cx.new(|cx|VisualView::new(document(r#"
+        const model=kind=>visual.scene([visual.object({kind})],{height:200});
+        return ()=>visual.showcase([{title:'Küp',view:model('box')},{title:'Küre',view:model('sphere')}],{compare:true});"#),cx))).unwrap());
+    let v = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    v.simulate_window_resize(window.into(), size(px(820.), px(720.)));
+    v.run_until_parked();
+    let first = v.debug_bounds("visual-scene-root/0").unwrap();
+    v.simulate_event(gpui::MouseDownEvent {
+        position: first.center(),
+        button: MouseButton::Left,
+        modifiers: Default::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    v.simulate_event(gpui::MouseMoveEvent {
+        position: first.center() + point(px(50.), px(12.)),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Default::default(),
+    });
+    v.simulate_event(gpui::MouseUpEvent {
+        position: first.center(),
+        button: MouseButton::Left,
+        click_count: 1,
+        modifiers: Default::default(),
+    });
+    v.run_until_parked();
+    let yaw = |v: &mut gpui::VisualTestContext, key: &str| {
+        window
+            .update(v, |view, _, _| {
+                view.scene_cache[key].borrow().as_ref().unwrap().orbit.yaw
+            })
+            .unwrap()
+    };
+    assert!((yaw(v, "root/0") - 0.5).abs() < 0.001);
+    assert_eq!(yaw(v, "root/0"), yaw(v, "root/2"));
+    let click = |v: &mut gpui::VisualTestContext, id: &'static str| {
+        let center = v
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("Missing {id}"))
+            .center();
+        v.simulate_click(center, Default::default());
+        v.run_until_parked();
+    };
+    click(v, "show-root-zoom-1");
+    assert!(v.debug_bounds("visual-scene-root/2").unwrap().size.height > first.size.height);
+    assert!((yaw(v, "root/2") - 0.5).abs() < 0.001);
+    click(v, "show-root-compare");
+    assert_eq!(yaw(v, "root/0"), yaw(v, "root/2"));
+    click(v, "visual-camera-reset-root");
+    assert_eq!(yaw(v, "root/0"), 0.);
+    assert_eq!(yaw(v, "root/2"), 0.);
+}

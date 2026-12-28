@@ -1552,9 +1552,11 @@ impl Monos {
                     let visual = match self.visual_documents.get(&id) {
                         Some(view) => Some(view.clone()),
                         None => serde_json::from_str(&document.body).ok().map(|visual| {
+                            let root = self.chat().map(|chat| chat.read(cx).summary.cwd.clone());
                             // The page header already titles it.
                             let view = cx.new(|cx| {
                                 let mut view = crate::visuals::VisualView::new(visual, cx);
+                                view.set_root(root.as_deref(), cx);
                                 view.set_inline(Some(String::new()), cx);
                                 view
                             });

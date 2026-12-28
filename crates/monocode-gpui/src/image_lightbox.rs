@@ -9,8 +9,13 @@ use std::{path::PathBuf, sync::Arc, time::Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Source {
+    /// Bounded, already decoded poster (e.g. a PDF page or Blender thumbnail).
+    Preview(Arc<RenderImage>),
     Path(PathBuf),
-    Embedded { data: Arc<str>, mime: SharedString },
+    Embedded {
+        data: Arc<str>,
+        mime: SharedString,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
@@ -141,6 +146,10 @@ impl ImageLightbox {
         cx.on_release(|this, cx| {
             if let Some(image) = this.image.take() {
                 cx.drop_image(image, None);
+                // An inline preview may still share this sprite.
+                if matches!(this.source, Source::Preview(_)) {
+                    cx.refresh_windows();
+                }
             }
             if let Source::Path(path) = &this.source {
                 cx.remove_asset::<ImgResourceLoader>(&path.clone().into());
@@ -148,9 +157,12 @@ impl ImageLightbox {
         })
         .detach();
         Self {
+            image: match &open.source {
+                Source::Preview(image) => Some(image.clone()),
+                _ => None,
+            },
             source: open.source,
             alt: open.alt,
-            image: None,
             failed: false,
             focus,
             restore,

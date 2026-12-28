@@ -99,8 +99,32 @@ pub struct Slice {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShowcaseItem {
+    pub title: String,
+    pub summary: String,
+    pub view: Node,
+    pub details: Option<Node>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Node {
+    File {
+        path: String,
+        poster: Option<String>,
+        line: usize,
+    },
+    Code {
+        source: String,
+        language: String,
+        start_line: usize,
+    },
+    Showcase {
+        items: Vec<ShowcaseItem>,
+        selected: usize,
+        compare: bool,
+    },
     Column {
         children: Vec<Node>,
         gap: f32,
@@ -338,6 +362,44 @@ impl Node {
                 children
                     .iter()
                     .try_for_each(|n| n.validate_with(depth + 1, budget))?;
+            }
+            Self::File { path, poster, line } => {
+                budget.files += 1;
+                if budget.files > 16 {
+                    return Err("A visual can reference at most 16 file views".into());
+                }
+                for name in std::iter::once(path).chain(poster) {
+                    budget.text(name, 4096)?;
+                    validate_file_reference(name)?;
+                }
+                bounded(*line as f64, 1., 10_000_000., "file line")?;
+            }
+            Self::Code {
+                source,
+                language,
+                start_line,
+            } => {
+                budget.text(source, 32_768)?;
+                budget.text(language, 64)?;
+                bounded(*start_line as f64, 1., 10_000_000., "code line")?;
+            }
+            Self::Showcase {
+                items, selected, ..
+            } => {
+                if !(1..=8).contains(&items.len()) || *selected >= items.len() {
+                    return Err("A showcase needs 1–8 items and a valid selection".into());
+                }
+                for item in items {
+                    budget.text(&item.title, 256)?;
+                    budget.text(&item.summary, 1024)?;
+                    if item.title.trim().is_empty() {
+                        return Err("Give each option a short title".into());
+                    }
+                    item.view.validate_with(depth + 1, budget)?;
+                    if let Some(details) = &item.details {
+                        details.validate_with(depth + 1, budget)?;
+                    }
+                }
             }
             Self::Text { text, .. } => budget.text(text, 16_384)?,
             Self::Stat {
@@ -612,6 +674,7 @@ fn points(values: &[f64], budget: &mut Budget) -> Result<(), String> {
 #[derive(Default)]
 struct Budget {
     nodes: usize,
+    files: usize,
     text_bytes: usize,
     primitives: usize,
     vertices: usize,
@@ -726,7 +789,23 @@ impl SceneObject {
                 }
                 bounded(*width as f64, 0.1, 12., "scene line width")?;
             }
-            _ => {
+            // Account for the geometry the renderer generates. Charging a
+            // box like a sphere made small side-by-side assemblies exceed
+            // the triangle ceiling even with only a few hundred triangles.
+            Geometry::Plane => {
+                budget.vertices += 4;
+                budget.triangles += 2;
+            }
+            Geometry::Box => {
+                budget.vertices += 8;
+                budget.triangles += 12;
+            }
+            Geometry::Cylinder | Geometry::Cone => {
+                // 32 radial segments with two caps.
+                budget.vertices += 66;
+                budget.triangles += 128;
+            }
+            Geometry::Sphere => {
                 budget.vertices += 512;
                 budget.triangles += 1024;
             }
@@ -736,6 +815,29 @@ impl SceneObject {
         }
         Ok(())
     }
+}
+
+/// Purely lexical. Only the desktop host can resolve a reference against
+/// the session's canonical workspace, and only when displaying it.
+pub fn validate_file_reference(name: &str) -> Result<(), String> {
+    let drive = cfg!(windows)
+        && name.as_bytes().get(1) == Some(&b':')
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .as_bytes()
+            .get(2)
+            .is_some_and(|c| matches!(c, b'/' | b'\\'));
+    if name.trim().is_empty()
+        || name.len() > 4096
+        || name.chars().any(char::is_control)
+        || name.starts_with("//")
+        || name.starts_with("\\\\")
+        || name.split(['/', '\\']).any(|part| part == "..")
+        || name[if drive { 2 } else { 0 }..].contains(':')
+    {
+        return Err("Use a local file in this project, without URLs or parent traversal".into());
+    }
+    Ok(())
 }
 
 fn validate_handler(handler: &str) -> Result<(), String> {

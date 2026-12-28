@@ -2,7 +2,7 @@
 use monocode_core::{provider::Kind, store::Store};
 use std::path::Path;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 pub(super) struct Discovery {
     key: String,
@@ -38,7 +38,7 @@ impl Discovery {
 
     pub(super) fn prepend(&self, prompt: String) -> String {
         format!(
-            "Optional native visuals are available; API reference: {} visual docs.\n\n{prompt}",
+            "Optional native visuals are available. For ideas and deliverables use visual.showcase with actual files, side-by-side choices and a short reason. API reference: {} visual docs.\n\n{prompt}",
             super::shlex_quote(&self.executable),
         )
     }

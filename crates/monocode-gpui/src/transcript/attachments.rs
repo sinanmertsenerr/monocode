@@ -46,6 +46,10 @@ impl Attachment {
         }
     }
 
+    pub(super) fn local_path(&self) -> Option<&PathBuf> {
+        self.path.as_ref().filter(|path| path.is_absolute())
+    }
+
     /// Everything a chip's size depends on. Embedded image data is skipped:
     /// it can be large, and chips have a fixed size.
     pub(super) fn hash_layout(&self, state: &mut impl std::hash::Hasher) {
@@ -121,7 +125,7 @@ impl Origin {
 /// A chip covers 36px at up to 3x, so it keeps a sprite this tall, never the
 /// full image. Opening the lightbox decodes the original separately.
 const THUMBNAIL_SIDE: u32 = 108;
-/// A Mono chat's sent photo fits a 240px square, kept at 2x.
+/// A chat's sent photo fits a 240px square, kept at 2x.
 pub(crate) const PHOTO_SIDE: f32 = 240.;
 const PHOTO_PIXELS: u32 = 480;
 
@@ -244,7 +248,7 @@ impl Render for Photo {
                         gpui::img(source.clone())
                             .size_full()
                             .rounded(px(16.))
-                            .object_fit(gpui::ObjectFit::Cover),
+                            .object_fit(gpui::ObjectFit::Contain),
                     )
                     .into_any_element(),
                 // Until it decodes, a quiet square holds the photo's place.
@@ -285,11 +289,50 @@ impl TranscriptView {
                         .size(px(36.))
                         .into_any_element()
                 } else {
+                    let path = file
+                        .local_path()
+                        .and_then(|p| p.to_str())
+                        .map(|path| path.replace('%', "%25").replace('#', "%23"));
                     div()
+                        .id(SharedString::from(format!("attached-file-{key}-{ix}")))
                         .min_w_0()
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .when_some(path, |d, path| {
+                            let keyboard = path.clone();
+                            d.role(Role::Button)
+                                .focusable()
+                                .tab_stop(true)
+                                .cursor_pointer()
+                                .aria_label(format!("{} dosyasını aç", file.name))
+                                .hover(|s| s.bg(content(0.12)))
+                                .focus_visible(|s| s.bg(content(0.14)))
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::file_editor::OpenPath(path.clone())),
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                })
+                                .on_key_down(move |event, window, cx| {
+                                    if matches!(
+                                        event.keystroke.key.as_str(),
+                                        "enter" | "space" | " "
+                                    ) {
+                                        window.dispatch_action(
+                                            Box::new(crate::file_editor::OpenPath(
+                                                keyboard.clone(),
+                                            )),
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }
+                                })
+                        })
                         .px_1()
                         .py_1()
                         .rounded_md()
@@ -299,9 +342,9 @@ impl TranscriptView {
                         ))
                         .child(
                             div()
-                                .max_w(px(140.))
+                                .max_w(px(170.))
                                 .truncate()
-                                .text_size(px(11.))
+                                .text_size(px(13.))
                                 .child(file.name.clone()),
                         )
                         .into_any_element()
@@ -310,7 +353,7 @@ impl TranscriptView {
             .into_any_element()
     }
 
-    /// A Mono chat's sent images, shown whole above the bubble like photos
+    /// A chat's sent images, shown whole above the bubble like photos
     /// in a messaging app.
     pub(super) fn photo_row(
         &mut self,
@@ -399,9 +442,21 @@ impl TranscriptView {
             .role(Role::Button)
             .focusable()
             .debug_selector(move || format!("transcript-image-{ix}"))
-            .aria_label(format!("Open {} full screen", file.name))
+            .aria_label(format!("{} görselini tam ekran aç", file.name))
             .when_some(source, |d, source| {
+                let keyboard = crate::image_lightbox::Open {
+                    source: source.clone(),
+                    alt: alt.clone(),
+                };
                 d.cursor(gpui::CursorStyle::PointingHand)
+                    .tab_stop(true)
+                    .focus_visible(|s| s.bg(content(0.14)))
+                    .on_key_down(move |event, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            window.dispatch_action(Box::new(keyboard.clone()), cx);
+                            cx.stop_propagation();
+                        }
+                    })
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
@@ -418,7 +473,7 @@ impl TranscriptView {
     }
 }
 
-/// Splits a Mono chat message's files into the images shown whole above its
+/// Splits a chat message's files into the images shown whole above its
 /// bubble and the files that stay inside it.
 pub(super) fn split_photos(files: &[Attachment]) -> (Vec<Attachment>, Vec<Attachment>) {
     files
