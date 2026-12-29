@@ -471,7 +471,6 @@ impl Input {
     pub(crate) fn set_read_only(&mut self, value: bool) {
         self.read_only = value;
     }
-    #[cfg(test)]
     pub(crate) fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -564,6 +563,14 @@ impl Input {
         cx.emit(Changed);
         cx.notify();
     }
+    /// An attachment caption is useful only as a whole, never truncated.
+    pub(crate) fn can_append_caption(&self, caption: &str) -> bool {
+        self.content.len().saturating_add(caption.len()) <= MAX_BYTES
+            && self.max_chars.is_none_or(|limit| {
+                self.content.encode_utf16().count() + caption.encode_utf16().count() <= limit
+            })
+    }
+
     pub fn is_composing(&self) -> bool {
         self.marked.is_some()
     }

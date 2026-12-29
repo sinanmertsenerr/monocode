@@ -320,6 +320,7 @@ impl TranscriptView {
         id: i64,
         cx: &mut Context<Self>,
     ) {
+        self.visual_session = Some(id);
         let directory = cx.background_executor().spawn(async move {
             let store = crate::runtime::locked(&store).ok()?;
             store.visual_archive(id).ok().flatten()
@@ -335,6 +336,42 @@ impl TranscriptView {
             });
         })
         .detach();
+    }
+
+    pub(super) fn stop_narration(&self, cx: &mut Context<Self>) {
+        for visual in self.visuals.values() {
+            visual.view.update(cx, |view, cx| view.stop_narration(cx));
+        }
+    }
+
+    pub(crate) fn contains_visual(&self, view: &gpui::Entity<VisualView>) -> bool {
+        self.visuals.values().any(|cached| cached.view == *view)
+    }
+
+    /// Only the immediate assistant answer may supply narration. Never read
+    /// user input, another turn, a tool payload, or arbitrary file contents.
+    fn visual_answer(&self, start: usize) -> String {
+        let Some(row) = self.source.get(start) else {
+            return String::new();
+        };
+        if !row.first || row.role != "assistant" {
+            return String::new();
+        }
+        let mut answer = String::new();
+        for (i, row) in self.source[start..].iter().enumerate() {
+            if i > 0 && (row.first || row.role != "assistant") {
+                break;
+            }
+            // One character of lookahead distinguishes a complete answer from
+            // an unfinished sentence, even when the cap falls between rows.
+            let left = VisualView::ANSWER_BYTES + 1 - answer.len();
+            let take = row.text.ceil_char_boundary(left.min(row.text.len()));
+            answer.push_str(&row.text[..take]);
+            if answer.len() > VisualView::ANSWER_BYTES {
+                break;
+            }
+        }
+        answer
     }
 
     fn visual_view(
@@ -381,7 +418,11 @@ impl TranscriptView {
                 .take(128)
                 .cloned()
                 .collect();
-            let view = cx.new(|cx| document.view(cx));
+            let view = cx.new(|cx| {
+                let mut view = document.view(cx);
+                view.session = self.visual_session;
+                view
+            });
             let changes = cx.subscribe(&view, |this, _, _: &VisualChanged, cx| {
                 this.remeasure_visual_rows();
                 this.list
@@ -422,6 +463,87 @@ impl TranscriptView {
             view.set_scope(base, cached.attached.clone(), cx)
         });
         view
+    }
+
+    /// A single on-demand slot keeps long prose readable without eagerly
+    /// parsing every answer or allocating a new interpreter for a summary.
+    pub(super) fn brief_button(
+        &self,
+        turn: usize,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(("response-brief", turn))
+            .debug_selector(|| "response-brief".into())
+            .role(Role::Button)
+            .aria_label("Kısa özeti odak modunda aç")
+            .tab_stop(true)
+            .focusable()
+            .cursor_pointer()
+            .h(px(24.))
+            .w(px(46.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .text_size(px(13.))
+            .text_color(content(0.8))
+            .focus_visible(|s| s.bg(content(0.16)))
+            .hover(|s| s.bg(content(0.09)).text_color(content(1.)))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child("Özet")
+            .on_click(cx.listener(move |this, _, window, cx| this.open_brief(turn, window, cx)))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        this.open_brief(turn, window, cx);
+                    }
+                }),
+            )
+    }
+
+    fn open_brief(&mut self, turn: usize, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        use monocode_core::visual::{Node, TextSize, ThemeColor};
+        if self.visual_session.is_none() || turn >= self.source.len() {
+            return;
+        }
+        let (rows, _) = self.response_rows(turn);
+        let answer = monocode_core::response::final_prose(&rows);
+        let summary = VisualView::readable_answer(&answer);
+        let text = if summary.is_empty() {
+            "Bu yanıt için güvenilir bir kısa özet çıkarılamadı.".to_owned()
+        } else {
+            summary.clone()
+        };
+        let tree = Arc::new(Node::Text {
+            text,
+            size: TextSize::Title,
+            color: ThemeColor::Ink,
+        });
+        let view = self.visual_view((turn, usize::MAX), Source::Automatic(tree), cx);
+        view.update(cx, |v, _| v.set_reading(summary));
+        // The footer suppresses mouse-down to protect the selection. There
+        // may be no focused element yet, so route from this transcript once
+        // it is released and the shell can check ownership of the new view.
+        if let Some(origin) = self.selection_focus.clone() {
+            window.defer(cx, move |window, cx| {
+                origin.dispatch_action(&crate::visuals::OpenFocus(view.downgrade()), window, cx);
+            });
+        }
+        cx.stop_propagation();
+    }
+
+    fn inline_story(
+        &mut self,
+        key: (usize, usize),
+        source: Source,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let view = self.visual_view(key, source, cx);
+        let answer = self.visual_answer(key.0);
+        view.update(cx, |view, cx| view.set_answer(answer, cx));
+        VisualView::inline_element(view, cx)
     }
 
     pub(super) fn automatic_row(
@@ -473,7 +595,7 @@ impl TranscriptView {
             .w_full()
             .min_w_0()
             .py_2()
-            .child(self.visual_view(key, Source::Automatic(tree), cx))
+            .child(self.inline_story(key, Source::Automatic(tree), cx))
             .children(toggle)
             .into_any_element()
     }
@@ -488,7 +610,7 @@ impl TranscriptView {
             .w_full()
             .min_w_0()
             .py_2()
-            .child(self.visual_view(key, Source::Files(files), cx))
+            .child(self.inline_story(key, Source::Files(files), cx))
             .into_any_element()
     }
 
@@ -500,12 +622,15 @@ impl TranscriptView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let view = self.visual_view((message, 0), Source::Program(document), cx);
-        view.update(cx, |view, cx| view.set_inline(None, cx));
+        view.update(cx, |view, cx| {
+            view.set_answer(String::new(), cx);
+            view.set_inline(None, cx)
+        });
         div()
             .w_full()
             .min_w_0()
             .py_3()
-            .child(view)
+            .child(VisualView::inline_element(view, cx))
             .into_any_element()
     }
 
@@ -613,12 +738,16 @@ impl TranscriptView {
         };
         let view = self.visual_view((message, 0), Source::Program(document), cx);
         let caption = caption.to_owned();
-        view.update(cx, |view, cx| view.set_inline(Some(caption), cx));
+        let answer = self.visual_answer(before);
+        view.update(cx, |view, cx| {
+            view.set_answer(answer, cx);
+            view.set_inline(Some(caption), cx)
+        });
         div()
             .w_full()
             .min_w_0()
             .py_2()
-            .child(view)
+            .child(VisualView::inline_element(view, cx))
             .into_any_element()
     }
 

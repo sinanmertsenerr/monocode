@@ -461,6 +461,62 @@ fn showcase_focus_compare_resize_and_disclose_keep_the_selected_option(cx: &mut 
 }
 
 #[cfg(target_os = "macos")]
+// Pin the same camera and scale. Only the delivery box changes.
+const DELIVERY: &str = r#"
+        // Use physical tones on surfaces that must read the same under both themes.
+        function cart(tall) {
+            const parts=[], orange='warning', ivory='porcelain', dark='graphite';
+            const paint=tall?'positive':'series3', roof=tall?1.10:.69;
+            const add=(position,scale,color,rotation=[0,0,0],kind='box')=>
+                parts.push(visual.object({kind},{position,scale,color,rotation}));
+            add([0,-.43,0],[2.81,.21,1.22],dark);
+            add([0,-.29,0],[2.85,.22,1.26],orange);
+            add([.85,.007,0],[.98,.45,1.2],orange);
+            add([.827,.302,0],[.87,.43,1.15],'marine');
+            add([.832,.566,0],[.99,.107,1.235],ivory);
+            add([1.291,.016,0],[.305,.227,1.18],orange);
+            add([1.412,-.141,0],[.077,.235,1.17],orange);
+            add([1.44,-.345,0],[.16,.124,1.3],'steel');
+            add([1.475,-.136,0],[.072,.17,.557],dark);
+            for(const y of [-.18,-.13,-.08]) add([1.515,y,0],[.012,.012,.50],'steel');
+            add([1.528,-.324,0],[.02,.086,.282],ivory);
+            add([-.54,(roof-.16)/2,0],[1.665,roof+.16,1.194],paint);
+            add([-.54,roof,0],[1.737,.073,1.252],paint);
+            add([-.54,-.144,0],[1.74,.063,1.252],'steel');
+            for(const s of [-1,1]){
+                const side=(x,y,z,w,h,d,c,r=0)=>add([x,y,z*s],[w,h,d],c,[0,0,r]);
+                for(const x of [-1.358,.269]) side(x,(roof-.15)/2,.603,.045,roof+.15,.026,'steel');
+                side(-.54,.204,.617,.684,.397,.031,ivory);
+                for(const dir of [-1,1]) side(-.54+.157*dir,.281,.638,.378,.042,.018,paint,.54*dir);
+                side(-.54,-.039,.609,1.53,.028,.013,ivory);
+                for(const x of [.429,1.228])side(x,.334,.572,.076,.425,.061,orange);
+                side(.808,.321,.587,.042,.42,.05,dark);
+                side(.845,.102,.606,.96,.047,.03,ivory);
+                side(.586,-.009,.614,.159,.042,.04,dark);
+                side(1.209,.194,.659,.051,.048,.182,dark);
+                side(1.188,.25,.742,.071,.148,.103,'steel');
+                side(1.458,-.13,.438,.08,.171,.221,dark);
+                side(1.504,-.112,.433,.056,.11,.164,ivory);
+                side(1.495,-.205,.458,.054,.052,.124,'brass');
+                side(-1.418,-.244,.51,.073,.147,.155,'negative');
+                for(const x of [-.907,.89]) {
+                    for(const [offset,diameter,depth,color] of [[.592,.639,.228,dark],[.714,.423,.046,'steel'],[.744,.291,.034,ivory],[.773,.146,.037,'brass']]){
+                        add([x,-.509,offset*s],[diameter,depth,diameter],color,[Math.PI/2,0,0],'cylinder');
+                    }
+                }
+            }
+            return visual.scene(parts,{height:252,camera:{eye:[3.12,1.65,5.32],target:[0,.08,0],fov:30}});
+        }
+        return ()=>visual.showcase([
+          {title:'Kısa kasa',summary:'Alçak geçitlere sığar.',view:cart(false),details:visual.code('const height = 0.85;', {language:'js'})},
+          {title:'Yüksek kasa',summary:'Daha büyük paketler sığar.',view:cart(true),details:visual.code('const height = 1.26;', {language:'js'})}
+        ],{compare:true});
+    "#;
+
+#[cfg(target_os = "macos")]
+mod stage;
+
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Requires a Metal device"]
 fn showcase_headless_native_frames() {
@@ -475,44 +531,7 @@ fn showcase_headless_native_frames() {
                 .child(self.0.clone())
         }
     }
-    // Pin the same camera and scale. Only the delivery box changes.
-    let example = r#"
-        const box=(position,scale,color)=>visual.object({kind:'box'},{position,scale,color});
-        function cart(tall){
-            const paint=tall?'positive':'series3', roof=tall?1.1:.69;
-            const parts=[
-                box([0,-.34,0],[2.8,.36,1.25],'warning'),
-                box([.86,.02,0],[.91,.4,1.17],'warning'),
-                box([.84,.28,0],[.82,.42,1.15],'series6'),
-                box([.84,.53,0],[.93,.10,1.21],'warning'),
-                box([1.29,-.04,0],[.26,.23,1.15],'warning'),
-                box([1.4,-.36,0],[.16,.12,1.26],'ink'),
-                box([1.42,-.17,0],[.06,.13,.51],'series6'),
-                box([-.5,(roof-.16)/2,0],[1.69,roof+.16,1.22],paint),
-                box([-.5,roof,0],[1.76,.08,1.29],paint)
-            ];
-            for(const side of [-1,1]){
-                parts.push(box([1.43,-.13,.43*side],[.05,.15,.2],'ink'),
-                    box([1.21,.28,.56*side],[.065,.42,.065],'warning'),
-                    box([.57,.28,.56*side],[.07,.42,.06],'warning'),
-                    box([.68,-.02,.598*side],[.17,.055,.035],'ink'),
-                    box([-.5,.21,.62*side],[.73,.39,.03],'ink'),
-                    box([-.5,.21,.64*side],[.49,.23,.03],paint),
-                    box([-.5,.21,.66*side],[.21,.09,.02],'ink'));
-                for(const x of [-.89,.87]){
-                    for (const [offset,diameter,tone] of [[.62,.63,'muted'],[.745,.37,'series6'],[.765,.18,'ink']]){
-                        parts.push(visual.object({kind:'cylinder'},{position:[x,-.52,offset*side],
-                            rotation:[1.5708,0,0],scale:[diameter,offset===.62?.24:.042,diameter],color:tone}));
-                    }
-                }
-            }
-            return visual.scene(parts,{height:222,camera:{eye:[3.25,1.65,5.1],target:[0,.05,0],fov:30}});
-        }
-        return ()=>visual.showcase([
-          {title:'Kısa kasa',summary:'Alçak geçitlere sığar.',view:cart(false),details:visual.code('const height = 0.85;', {language:'js'})},
-          {title:'Yüksek kasa',summary:'Daha büyük paketler sığar.',view:cart(true),details:visual.code('const height = 1.26;', {language:'js'})}
-        ],{compare:true});
-    "#;
+    let example = DELIVERY;
     let files = r#"return ()=>visual.showcase([
       {title:"Uygulama simgesi", summary:"PNG dosyası kırpılmadan görünür.", view:visual.file("assets/monocode.png")},
       {title:"Kaydırıcının kodu",summary:"Sınırlar ve adım boyu burada.",view:visual.file("src/visuals.rs",{line:LINE})}
@@ -535,13 +554,14 @@ fn showcase_headless_native_frames() {
           details:visual.table(["Kalem","Altın"],[["Temel gelir","5.360"],["Acele bonusu","25"],["Diğer harcamalar","1.160"],["Efektler","1.600"]])
         }]);"#;
     for (name, width, height, source, light) in [
-        ("wide", 820., 488., example, false),
-        ("narrow", 352., 888., example, false),
-        ("light", 820., 488., example, true),
-        ("files", 840., 416., files.as_str(), false),
+        ("wide", 820., 500., example, false),
+        ("stage", 1160., 820., example, false),
+        ("narrow", 352., 986., example, false),
+        ("light", 820., 500., example, true),
+        ("files", 840., 486., files.as_str(), false),
         ("budget", 620., 370., budget, false),
-        ("ideas", 750., 204., example, false),
-        ("results", 710., 286., example, false),
+        ("ideas", 750., 244., example, false),
+        ("results", 710., 360., example, false),
     ] {
         let mut cx = gpui::HeadlessAppContext::with_platform(
             Arc::new(gpui_apple::AppleTextSystem::new()),
@@ -553,7 +573,7 @@ fn showcase_headless_native_frames() {
             },
         );
         let window = cx
-            .open_window(size(px(width), px(height)), |_, cx| {
+            .open_window(size(px(width), px(height)), |window, cx| {
                 let prefs = crate::settings::Preferences {
                     theme: if light { "light".into() } else { "dark".into() },
                     ..Default::default()
@@ -590,6 +610,14 @@ fn showcase_headless_native_frames() {
                         ),
                         cx,
                     );
+                    if name == "stage" {
+                        view.set_answer(
+                            "Yüksek kasa büyük paketleri taşır, kısa kasa alçak geçitlerden geçer."
+                                .into(),
+                            cx,
+                        );
+                        view.enter_focus(window, cx);
+                    }
                     view
                 });
                 cx.new(|_| Frame(view))
@@ -758,6 +786,7 @@ fn a_blank_canvas_cannot_use_its_heading_or_card_as_paint_evidence(cx: &mut Test
                             y: 400.,
                             width: 20.,
                             height: 20.,
+                            radius: None,
                             color: ThemeColor::Ink,
                         }],
                     },

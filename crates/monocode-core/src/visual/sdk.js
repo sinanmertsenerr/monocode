@@ -160,7 +160,7 @@
       return {kind: "canvas", shapes, width: o.width ?? 640, height: o.height ?? 320};
     },
     rect(x, y, width, height, o) {
-      o = options(o, ["color"]); return {kind: "rect", x, y, width, height, color: color(o)};
+      o = options(o, ["color", "radius"]); return {kind: "rect", x, y, width, height, radius: o.radius, color: color(o)};
     },
     circle(x, y, radius, o) {
       o = options(o, ["color"]); return {kind: "circle", x, y, radius, color: color(o)};
@@ -172,7 +172,7 @@
       o = options(o, ["width", "color"]); return {kind: "polyline", points, width: o.width ?? 2, color: color(o)};
     },
     label(x, y, value, o) {
-      o = options(o, ["color"]); return {kind: "label", x, y, text: text(value), color: o.color ?? "ink"};
+      o = options(o, ["color", "size"]); return {kind: "label", x, y, text: text(value), size: o.size, color: o.color ?? "ink"};
     },
     object(geometry, o) {
       o = options(o, ["position", "rotation", "scale", "color"]);

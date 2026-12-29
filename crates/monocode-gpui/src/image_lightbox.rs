@@ -5,7 +5,24 @@ use gpui::{
     ImageFormat, ImgResourceLoader, KeyBinding, MouseButton, Pixels, Point, RenderImage, Role,
     SharedString, Size, Window, actions, canvas, div, img, point, prelude::*, px, size,
 };
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+mod controls;
+mod export;
+mod marks;
+mod notes;
+use controls::Controls;
+use marks::Markup;
+
+#[cfg(test)]
+mod feedback_tests;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Source {
@@ -29,11 +46,16 @@ pub(crate) enum Source {
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = image_lightbox, no_json)]
 pub(crate) struct Open {
+    /// Explicit owner from the originating tile. Keyboard focus may be in another split.
+    pub session: Option<i64>,
     pub source: Source,
     pub alt: SharedString,
 }
 
-actions!(image_lightbox, [Close, ZoomIn, ZoomOut, ResetZoom]);
+actions!(
+    image_lightbox,
+    [Close, ZoomIn, ZoomOut, ResetZoom, NextTool, PreviousTool]
+);
 
 pub(crate) fn bind(cx: &mut App) {
     for modifier in ["cmd", "ctrl"] {
@@ -44,7 +66,11 @@ pub(crate) fn bind(cx: &mut App) {
             KeyBinding::new(&format!("{modifier}-0"), ResetZoom, Some("ImageLightbox")),
         ]);
     }
-    cx.bind_keys([KeyBinding::new("escape", Close, Some("ImageLightbox"))]);
+    cx.bind_keys([
+        KeyBinding::new("escape", Close, Some("ImageLightbox")),
+        KeyBinding::new("tab", NextTool, Some("ImageLightbox")),
+        KeyBinding::new("shift-tab", PreviousTool, Some("ImageLightbox")),
+    ]);
 }
 
 const MIN_SCALE: f32 = 1.;
@@ -105,7 +131,20 @@ fn fitted_size(natural: Size<Pixels>, viewport: Size<Pixels>) -> Size<Pixels> {
     size(natural.width * ratio, natural.height * ratio)
 }
 
+#[derive(Clone)]
 pub(crate) struct Closed;
+
+#[derive(Clone)]
+pub(crate) struct Feedback {
+    pub png: Vec<u8>,
+    pub note: String,
+}
+
+struct PendingFeedback {
+    id: u64,
+    _task: gpui::Task<()>,
+}
+
 pub(crate) struct ImageLightbox {
     source: Source,
     alt: SharedString,
@@ -118,8 +157,11 @@ pub(crate) struct ImageLightbox {
     view: View,
     transition: Option<(View, Instant)>,
     drag: Option<(View, Point<Pixels>)>,
+    controls: Controls,
+    markup: Option<Markup>,
 }
 impl EventEmitter<Closed> for ImageLightbox {}
+impl EventEmitter<Feedback> for ImageLightbox {}
 
 impl ImageLightbox {
     pub(crate) fn new(open: Open, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -206,15 +248,94 @@ impl ImageLightbox {
             view: View::IDENTITY,
             transition: None,
             drag: None,
+            controls: Controls::new(cx),
+            markup: None,
         }
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.markup = None;
         if let Some(restore) = self.restore.take() {
             window.focus(&restore, cx);
         }
         cx.emit(Closed);
         cx.stop_propagation();
+    }
+
+    /// Check this before and after the shell's asynchronous attachment write.
+    /// Cancelling and confirming again must invalidate the earlier write.
+    pub(crate) fn pending_feedback(&self) -> Option<u64> {
+        self.markup.as_ref()?.pending.as_ref().map(|p| p.id)
+    }
+
+    fn confirm_feedback(&mut self, cx: &mut Context<Self>) {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let (Some(editor), Some(image)) = (&mut self.markup, self.image.clone()) else {
+            return;
+        };
+        if !editor.can_confirm() {
+            return;
+        }
+        if editor
+            .notes
+            .iter()
+            .any(|input| input.read(cx).is_composing())
+        {
+            editor.error = Some("Önce yazdığın notu tamamla.".into());
+            return;
+        }
+        let notes: Vec<_> = editor
+            .notes
+            .iter()
+            .map(|field| field.read(cx).content.clone())
+            .collect();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let marks = editor.marks.clone();
+        let name = export::label(&self.alt, &self.source);
+        let renderer = cx.svg_renderer();
+        let work = cx.background_executor().spawn(async move {
+            let _permit = crate::visuals::DecodePermit::acquire().await;
+            export::feedback(&image, &marks, &name, &notes, &renderer)
+        });
+        editor.error = None;
+        // Retain the task until the shell acknowledges the event. Cancelling
+        // the edit drops the task so a late render cannot attach a stale draft.
+        let task = cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.pending_feedback() != Some(id) {
+                    return;
+                }
+                if let Some(feedback) = result {
+                    cx.emit(feedback);
+                } else if let Some(editor) = &mut this.markup {
+                    editor.pending = None;
+                    editor.error = Some("Görsel hazırlanamadı. Tekrar dene.".into());
+                    cx.notify();
+                }
+            });
+        });
+        editor.pending = Some(PendingFeedback { id, _task: task });
+    }
+
+    pub(crate) fn feedback_result(
+        &mut self,
+        error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = &mut self.markup else {
+            return;
+        };
+        if editor.pending.take().is_none() {
+            return;
+        }
+        if let Some(error) = error {
+            editor.error = Some(error.into());
+            cx.notify();
+        } else {
+            self.close(window, cx);
+        }
     }
 
     fn displayed_view(&self) -> View {
@@ -236,11 +357,9 @@ impl ImageLightbox {
     }
 
     fn set_view(&mut self, next: View, cx: &mut Context<Self>) {
-        let next = next.clamp(self.viewport, self.image_size);
+        let next = next.clamp(self.stage().size, self.image_size);
         if next != self.view {
-            self.transition = self
-                .drag
-                .is_none()
+            self.transition = (self.drag.is_none() && !cx.reduce_motion())
                 .then(|| (self.displayed_view(), Instant::now()));
             self.view = next;
             cx.notify();
@@ -248,19 +367,16 @@ impl ImageLightbox {
     }
 
     fn zoom_at(&mut self, scale: f32, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let stage = self.stage();
         self.set_view(
             self.view
-                .zoom_at(scale, pointer, self.viewport, self.image_size),
+                .zoom_at(scale, pointer - stage.origin, stage.size, self.image_size),
             cx,
         );
     }
 
     fn zoom_key(&mut self, factor: f32, cx: &mut Context<Self>) {
-        self.zoom_at(
-            self.view.scale * factor,
-            point(self.viewport.width / 2., self.viewport.height / 2.),
-            cx,
-        );
+        self.zoom_at(self.view.scale * factor, self.stage().center(), cx);
         cx.stop_propagation();
     }
 
@@ -269,11 +385,8 @@ impl ImageLightbox {
             self.image_size.width * view.scale,
             self.image_size.height * view.scale,
         );
-        Bounds::new(
-            point(
-                (self.viewport.width - dimensions.width) / 2. + px(view.x),
-                (self.viewport.height - dimensions.height) / 2. + px(view.y),
-            ),
+        Bounds::centered_at(
+            self.stage().center() + point(px(view.x), px(view.y)),
             dimensions,
         )
     }
@@ -295,15 +408,16 @@ impl Render for ImageLightbox {
             }
         }
         self.viewport = window.viewport_size();
+        let stage = self.stage();
         if let Some(image) = &self.image {
             let natural = image.size(0);
             self.image_size = fitted_size(
                 size(px(natural.width.0 as f32), px(natural.height.0 as f32)),
-                self.viewport,
+                stage.size,
             );
         }
-        self.view = self.view.clamp(self.viewport, self.image_size);
-        let view = self.displayed_view().clamp(self.viewport, self.image_size);
+        self.view = self.view.clamp(stage.size, self.image_size);
+        let view = self.displayed_view().clamp(stage.size, self.image_size);
         if self
             .transition
             .is_some_and(|(_, born)| born.elapsed().as_secs_f32() < 0.06)
@@ -314,19 +428,30 @@ impl Render for ImageLightbox {
         }
         let bounds = self.image_bounds(view);
         let zoomed = self.view.scale > MIN_SCALE;
+        self.align_cursor(bounds, window);
+        let marking = self.markup.is_some();
+        let notes = self.note_bar(window, cx);
         div()
             .id("image-lightbox")
             .debug_selector(|| "image-lightbox".into())
             .role(Role::Dialog)
-            .aria_label(format!("Image preview: {}", self.alt))
+            .aria_label(format!("Görsel önizlemesi · {}", self.alt))
             .key_context("ImageLightbox")
             .absolute()
             .top_0()
             .left_0()
             .w(self.viewport.width)
             .h(self.viewport.height)
+            .occlude()
             .overflow_hidden()
-            .on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx)))
+            .on_action(cx.listener(|this, _: &Close, window, cx| this.escape(window, cx)))
+            .on_action(cx.listener(|this, _: &NextTool, window, cx| this.cycle(false, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &PreviousTool, window, cx| this.cycle(true, window, cx)),
+            )
+            .capture_key_down(
+                cx.listener(move |this, key, window, cx| this.key_down(key, bounds, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_key(KEY_ZOOM_STEP, cx)))
             .on_action(
                 cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_key(1. / KEY_ZOOM_STEP, cx)),
@@ -339,11 +464,15 @@ impl Render for ImageLightbox {
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    if !this
-                        .image_bounds(this.displayed_view())
-                        .contains(&event.position)
-                        || this.image.is_none()
-                    {
+                    // Hit-test the frame that was actually painted, including during zoom.
+                    if this.markup.is_some() && !event.modifiers.alt {
+                        if bounds.contains(&event.position) && stage.contains(&event.position) {
+                            this.begin_mark(event.position, bounds, window, cx);
+                        }
+                    } else if !bounds.contains(&event.position) || this.image.is_none() {
+                        if this.markup.is_some() {
+                            return;
+                        }
                         this.close(window, cx);
                     } else if event.click_count == 2 {
                         this.drag = None;
@@ -359,28 +488,42 @@ impl Render for ImageLightbox {
                     }
                 }),
             )
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                if let Some((origin, pointer)) = this.drag {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.set_view(
-                            View {
-                                x: origin.x + (event.position.x - pointer.x).as_f32(),
-                                y: origin.y + (event.position.y - pointer.y).as_f32(),
-                                ..origin
-                            },
-                            cx,
-                        );
-                    } else {
-                        this.drag = None;
+            // A root on_click would consume the release before on_mouse_up.
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    if let Some(editor) = &mut this.markup
+                        && editor.drag.is_some()
+                    {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            editor.update_drag(event.position, bounds);
+                        } else {
+                            editor.drag = None;
+                        }
                         cx.notify();
+                    } else if let Some((origin, pointer)) = this.drag {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            this.set_view(
+                                View {
+                                    x: origin.x + (event.position.x - pointer.x).as_f32(),
+                                    y: origin.y + (event.position.y - pointer.y).as_f32(),
+                                    ..origin
+                                },
+                                cx,
+                            );
+                        } else {
+                            this.drag = None;
+                            cx.notify();
+                        }
                     }
-                }
-                cx.stop_propagation();
-            }))
+                    cx.stop_propagation();
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    if let Some(editor) = &mut this.markup {
+                        editor.finish_drag(event.position, bounds);
+                    }
                     this.drag = None;
                     cx.notify();
                     cx.stop_propagation();
@@ -389,6 +532,9 @@ impl Render for ImageLightbox {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    if let Some(editor) = &mut this.markup {
+                        editor.drag = None;
+                    }
                     this.drag = None;
                     cx.notify();
                 }),
@@ -421,7 +567,13 @@ impl Render for ImageLightbox {
             .child(
                 canvas(
                     |_, _, _| {},
-                    |bounds, _, window, _| {
+                    move |bounds, _, window, _| {
+                        if marking {
+                            // Hide the previous image entirely, especially through
+                            // transparent areas of the active frame.
+                            window.paint_quad(gpui::fill(bounds, gpui::rgb(0x101318)));
+                            return;
+                        }
                         let quad = gpui::fill(bounds, black(0.85));
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
                         let quad = quad
@@ -433,27 +585,47 @@ impl Render for ImageLightbox {
                 .size_full(),
             )
             .when_some(self.image.clone(), |d, image| {
+                let picture = div()
+                    .absolute()
+                    .left(bounds.left())
+                    .top(bounds.top() - stage.top())
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .debug_selector(|| "lightbox-image".into())
+                    .cursor(if self.drag.is_some() {
+                        CursorStyle::ClosedHand
+                    } else if let Some(editor) = &self.markup {
+                        if editor.editable() {
+                            CursorStyle::Crosshair
+                        } else {
+                            CursorStyle::Arrow
+                        }
+                    } else if !zoomed {
+                        CursorStyle::PointingHand
+                    } else {
+                        CursorStyle::OpenHand
+                    })
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(25.), black(0.25))
+                            .blur_radius(px(50.))
+                            .spread_radius(px(-12.)),
+                    ])
+                    .child(img(image).size_full())
+                    .when_some(self.markup.as_ref(), |d, editor| {
+                        d.children(editor.overlay(bounds, stage, cx))
+                    });
                 d.child(
                     div()
+                        .id("lightbox-canvas")
+                        .debug_selector(|| "lightbox-canvas".into())
                         .absolute()
-                        .left(bounds.left())
-                        .top(bounds.top())
-                        .w(bounds.size.width)
-                        .h(bounds.size.height)
-                        .debug_selector(|| "lightbox-image".into())
-                        .cursor(if !zoomed {
-                            CursorStyle::PointingHand
-                        } else if self.drag.is_some() {
-                            CursorStyle::ClosedHand
-                        } else {
-                            CursorStyle::OpenHand
-                        })
-                        .shadow(vec![
-                            BoxShadow::new(px(0.), px(25.), black(0.25))
-                                .blur_radius(px(50.))
-                                .spread_radius(px(-12.)),
-                        ])
-                        .child(img(image).size_full()),
+                        .top(stage.top())
+                        .left_0()
+                        .w_full()
+                        .h(stage.size.height)
+                        .overflow_hidden()
+                        .when(self.markup.is_some(), |d| self.canvas_focus(d, bounds, cx))
+                        .child(picture),
                 )
             })
             .when(self.failed, |d| {
@@ -464,16 +636,18 @@ impl Render for ImageLightbox {
                         .items_center()
                         .justify_center()
                         .text_color(white(0.8))
-                        .child("Couldn’t load image"),
+                        .child("Görsel yüklenemedi"),
                 )
             })
+            .when(self.image.is_some(), |d| d.child(self.toolbar(window, cx)))
+            .children(notes)
             .child(
                 div()
                     .id("close-image-preview")
                     .group("image-preview-close")
                     .debug_selector(|| "close-image-preview".into())
                     .role(Role::Button)
-                    .aria_label("Close image preview")
+                    .aria_label("Görseli kapat")
                     .track_focus(&self.focus)
                     .absolute()
                     .top(px(16.))
@@ -604,7 +778,7 @@ mod tests {
             ))),
             ..Default::default()
         }, |window, cx| cx.new(|cx| {
-            let mut preview = ImageLightbox::new(Open { source: Source::Path("unused.png".into()), alt: "Test image".into() }, window, cx);
+            let mut preview = ImageLightbox::new(Open { session:None, source: Source::Path("unused.png".into()), alt: "Test image".into() }, window, cx);
             preview.image = Some(Image::from_bytes(ImageFormat::Svg, br##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#4da3f5"/></svg>"##.to_vec()).to_image_data(cx.svg_renderer()).unwrap());
             preview
         })).unwrap());

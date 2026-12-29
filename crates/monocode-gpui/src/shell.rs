@@ -32,6 +32,8 @@ mod panel_peek;
 mod picker_preferences;
 mod pinned_tabs;
 mod project_rail;
+mod visual_feedback;
+mod visual_stage;
 pub(crate) use project_rail::ProjectTooltip;
 mod project_removal;
 mod quit_guard;
@@ -244,6 +246,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(&format!("{modifier}-["), VisitBack, context),
         KeyBinding::new(&format!("{modifier}-]"), VisitForward, context),
         KeyBinding::new("escape", DismissMenu, context),
+        KeyBinding::new("escape", crate::visuals::CloseVisualFocus, Some("VisualFocus")),
         KeyBinding::new("alt-s", ToggleSwarmBoard, context),
         KeyBinding::new(&format!("{modifier}-b"), ToggleSidebar, context),
         KeyBinding::new(&format!("{modifier}-alt-a"), ToggleKeepAwake, context),
@@ -425,7 +428,7 @@ pub(crate) struct ShellMenu {
 }
 /// The gap the traffic lights take in the title bar (`w-[78px]`, or `w-2.5`
 /// where the window has none, as in macOS fullscreen).
-const TRAFFIC_LIGHTS: f32 = if cfg!(target_os = "macos") { 78. } else { 10. };
+const TRAFFIC_LIGHTS: f32 = crate::theme::TRAFFIC_LIGHTS;
 const NO_TRAFFIC_LIGHTS: f32 = 10.;
 // The tab strip's padding; the trailing side also has `TITLE_TAB_GAP` before
 // the strip's drag area.
@@ -643,7 +646,8 @@ struct SessionPreview {
 pub(crate) struct Shell {
     monos: Option<Entity<crate::monos::Monos>>,
     quick_open: Option<quick_open::Open>,
-    image_lightbox: Option<(Entity<crate::image_lightbox::ImageLightbox>, Subscription)>,
+    visual_stage: Option<visual_stage::Active>,
+    image_lightbox: Option<visual_feedback::Preview>,
     app_bridge: Option<monocode_core::mono::bridge::Server>,
     mobile: mobile_host::Mobile,
     app_results: HashMap<(i64, String), (String, Result<serde_json::Value, String>)>,
@@ -1126,6 +1130,7 @@ impl Shell {
             monos: None,
             quick_open: None,
             image_lightbox: None,
+            visual_stage: None,
             app_bridge: None,
             mobile: mobile_host::Mobile::default(),
             app_results: HashMap::new(),
@@ -8866,6 +8871,7 @@ fn enter_from(leaf: &LayoutLeaf) -> (Edge, Rect) {
 }
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.validate_visual_stage(window, cx);
         self.keep_visible_idle_agents(cx);
         self.sync_ui_scale(window, cx);
         self.bind_keep_awake(window, cx);
@@ -9174,27 +9180,22 @@ impl Render for Shell {
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers.number_of_modifiers() == 0
+                    && this.visual_stage.is_none()
+                    && this.image_lightbox.is_none()
                     && this.escape_linked_panel(cx)
                 {
                     cx.stop_propagation();
                 }
             }))
             .capture_key_up(cx.listener(|this, _, _, _| this.archive_shortcut_held = false))
+            .on_action(cx.listener(Self::open_visual_stage))
+            .on_action(cx.listener(Self::mark_visual))
             .on_action(cx.listener(|this, _: &ArchiveSession, window, cx| {
                 this.archive_active_session(window, cx)
             }))
             .on_action(
                 cx.listener(|this, open: &crate::image_lightbox::Open, window, cx| {
-                    let view = cx.new(|cx| {
-                        crate::image_lightbox::ImageLightbox::new(open.clone(), window, cx)
-                    });
-                    let closed =
-                        cx.subscribe(&view, |this, _, _: &crate::image_lightbox::Closed, cx| {
-                            this.image_lightbox = None;
-                            cx.notify();
-                        });
-                    this.image_lightbox = Some((view, closed));
-                    cx.notify();
+                    this.open_image(open, window, cx);
                 }),
             )
             .flex()
@@ -9418,6 +9419,10 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &DismissMenu, window, cx| {
                 if this.quit_guard.is_some() {
                     this.dismiss_quit_guard(window, cx);
+                    return;
+                }
+                if this.visual_stage.is_some() {
+                    this.dismiss_visual_stage(window, cx);
                     return;
                 }
                 if this.cancel_project_rail_drag(cx) || this.cancel_space_drag(cx) {
@@ -9711,9 +9716,14 @@ impl Render for Shell {
                     .and_then(|view| view.update(cx, |view, cx| view.mobile_overlay(window, cx))),
             )
             .children(
+                self.visual_stage
+                    .as_ref()
+                    .map(visual_stage::Active::overlay),
+            )
+            .children(
                 self.image_lightbox
                     .as_ref()
-                    .map(|(view, _)| crate::image_lightbox::overlay(view)),
+                    .map(|preview| crate::image_lightbox::overlay(&preview.view)),
             )
             .children(self.quit_guard_modal(window, cx))
             .map(|root| {

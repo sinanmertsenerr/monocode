@@ -510,6 +510,7 @@ impl TranscriptView {
                 })
             });
         let alt = file.name.clone();
+        let session = self.visual_session;
         div()
             .id(SharedString::from(format!("attachment-{key}-{ix}")))
             .flex_shrink_0()
@@ -519,6 +520,7 @@ impl TranscriptView {
             .aria_label(format!("{} görselini tam ekran aç", file.name))
             .when_some(source, |d, source| {
                 let keyboard = crate::image_lightbox::Open {
+                    session,
                     source: source.clone(),
                     alt: alt.clone(),
                 };
@@ -536,6 +538,7 @@ impl TranscriptView {
                         cx.stop_propagation();
                         window.dispatch_action(
                             Box::new(crate::image_lightbox::Open {
+                                session,
                                 source: source.clone(),
                                 alt: alt.clone(),
                             }),

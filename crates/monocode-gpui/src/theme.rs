@@ -11,6 +11,16 @@ pub(crate) const COLUMN: f32 = 832.;
 /// composer's text as it scrolls past.
 pub(crate) const COLUMN_PAD: f32 = 23.;
 pub(crate) const TITLE_BAR_HEIGHT: f32 = 40.;
+pub(crate) const TRAFFIC_LIGHTS: f32 = if cfg!(target_os = "macos") { 78. } else { 10. };
+
+/// Full-window previews still share the top-left corner with AppKit.
+pub(crate) fn overlay_inset(window: &gpui::Window, normal: f32) -> f32 {
+    if window.is_fullscreen() || window.is_simple_fullscreen() {
+        normal
+    } else {
+        normal.max(TRAFFIC_LIGHTS)
+    }
+}
 pub(crate) const TITLE_TAB_TEXT_SIZE: f32 = 13.;
 pub(crate) const TITLE_TAB_MAX_WIDTH: f32 = 224.;
 pub(crate) const PANE_HEADER_HEIGHT: f32 = 36.;

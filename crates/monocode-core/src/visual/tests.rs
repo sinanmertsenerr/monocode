@@ -2,6 +2,57 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn object_palette_is_theme_independent_and_never_a_text_style() {
+    for tone in [
+        "graphite",
+        "steel",
+        "porcelain",
+        "marine",
+        "brass",
+        "series2",
+    ] {
+        let tree = check(&format!(
+            "return ()=>visual.scene([visual.object({{kind:'box'}},{{color:'{tone}'}})]);"
+        ))
+        .unwrap();
+        let serialized = serde_json::to_value(tree).unwrap();
+        assert_eq!(serialized["objects"][0]["color"], tone);
+        assert!(serde_json::from_value::<Node>(serialized).is_ok());
+    }
+    assert!(check("return ()=>visual.text('Read me',{color:'graphite'});").is_err());
+    assert!(
+        check("return ()=>visual.scene([visual.object({kind:'box'},{color:'url(x)'})]);").is_err()
+    );
+}
+
+#[test]
+fn illustration_detail_preserves_semantic_styles_and_old_drawings() {
+    let tree = check(
+        r#"return () => visual.canvas([
+        visual.rect(8,8,176,56,{radius:12,color:'series6'}),
+        visual.label(16,42,"Önce",{size:"title"}),
+        visual.label(18,92,"Sonra")
+    ]);"#,
+    )
+    .unwrap();
+    let value = serde_json::to_value(tree).unwrap();
+    assert_eq!(value["shapes"][0]["radius"], 12.);
+    assert_eq!(value["shapes"][1]["size"], "title");
+    assert!(value["shapes"][2].get("size").is_none());
+    for invalid in [
+        "visual.rect(1,1,40,18,{radius:-1})",
+        "visual.rect(1,1,40,18,{radius:99})",
+        "visual.label(5,9,'x',{size:300})",
+        "visual.label(5,9,'x',{font:'untrusted'})",
+    ] {
+        assert!(
+            check(&format!("return ()=>visual.canvas([{invalid}]);")).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn preflight_rejects_blank_results_and_hidden_empty_choices() {
     for js in [
         "return ()=>visual.column([visual.text(' ')]);",

@@ -778,6 +778,7 @@ pub(crate) struct TranscriptView {
     source: Vec<Row>,
     source_bytes: usize,
     attachment_images: HashMap<String, gpui::Entity<attachments::Photo>>,
+    visual_session: Option<i64>,
     visual_archive: Option<monocode_core::visual::preview::Archive>,
     visuals: HashMap<(usize, usize), visuals::CachedVisual>,
     /// Index placements by message so a later use of an id never rewrites history.
@@ -1262,6 +1263,9 @@ impl TranscriptView {
         } else {
             let text = output.clone();
             let quote = output.clone();
+            if self.visual_session.is_some() {
+                actions = actions.child(self.brief_button(turn, cx));
+            }
             actions = actions
                 .child(
                     response_actions::button(
@@ -2398,7 +2402,9 @@ impl TranscriptView {
             metrics.is_some() || info.output_rate.and_then(monocode_core::speed::valid_rate).is_some();
         // Reserve the full icon strip before the sibling clock is laid out.
         // Intrinsic flex measurement otherwise reports only its widest button.
+        let brief = !output.is_empty() && self.visual_session.is_some();
         let strip_width = if output.is_empty() { 14. } else { 44. }
+            + if brief { 50. } else { 0. }
             + if self.side_question { 0. } else { 52. }
             + if show_metrics { 29. } else { 0. };
         let mut actions = div()
@@ -2407,6 +2413,9 @@ impl TranscriptView {
             .gap(px(4.))
             .flex_shrink_0()
             .w(px(strip_width));
+        if brief {
+            actions = actions.child(self.brief_button(turn, cx));
+        }
         if !output.is_empty() {
             let copy_label = if copied { "Copied" } else { "Copy response" };
             let anchor = self
@@ -2666,6 +2675,7 @@ impl TranscriptView {
             source: Vec::new(),
             source_bytes: 0,
             attachment_images: HashMap::new(),
+            visual_session: None,
             visual_archive: None,
             visuals: HashMap::new(),
             placed: HashSet::new(),
@@ -3135,6 +3145,9 @@ impl TranscriptView {
     pub(crate) fn visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
+        }
+        if !visible {
+            self.stop_narration(cx);
         }
         self.selection.clear();
         let now = Instant::now();

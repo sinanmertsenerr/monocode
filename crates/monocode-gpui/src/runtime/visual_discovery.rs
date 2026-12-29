@@ -2,7 +2,7 @@
 use monocode_core::{provider::Kind, store::Store, visual_bridge::PRESENTATION_GUIDANCE};
 use std::path::Path;
 
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 
 pub(super) struct Discovery {
     key: String,

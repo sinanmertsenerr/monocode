@@ -53,7 +53,14 @@ Lead with any blocker, caveat or action the user needs. Give each option a short
 title and one sentence in the user's language explaining its effect. Keep proof
 and longer explanations in details. Compare options at the same scale.
 The user can switch, compare side by side, enlarge, and return without sending
-a message. Ask for their choice in prose only when a decision is needed.
+a message. A focus view can fill the window, with a short local summary and
+optional speech. Put the outcome and any critical limitation in brief sentences.
+For visual feedback the user can mark a point or area on a still and attach
+the annotated copy to a draft. Treat its numbered markers as references.
+For design revisions prefer two verified same-size screenshots or renders
+in a showcase, older first. The host can wipe between stills or outline the
+changed preview pixels. Do not infer runtime behavior from a code diff.
+Ask for their choice in prose only when a decision is needed.
 
 return () => visual.showcase([
   {title:'Coast', summary:'The trail leaves the road clear.',
@@ -109,12 +116,17 @@ visual.input(label,value,onChange,{placeholder?}), select(label,options,selected
 Input handlers receive a string (up to 4096 bytes); select handlers receive an index.
 Select and input labels are not shown: make options and placeholders self-explanatory.
 visual.canvas(shapes,{width?,height?})
-Canvas shapes: visual.rect(x,y,w,h,{color?}), circle(x,y,r,{color?}),
+Canvas shapes: visual.rect(x,y,w,h,{color?,radius?}), circle(x,y,r,{color?}),
 line(x1,y1,x2,y2,{color?,width?}), polyline([[x,y],...],{color?,width?}),
-label(x,y,text,{color?}): x is the left edge of the text and y is its baseline.
+label(x,y,text,{color?,size?}): x is the left edge and y is its baseline.
+Use named sizes (body, subtitle, title, hero) for readable annotations and a
+corner radius no larger than half the shorter side. Keep labels inside bounds.
 visual.scene(objects,{width?,height?,camera?})
 Scene objects: visual.object({kind:'box'|'sphere'|'cylinder'|'cone'|'plane'},
 {position:[x,y,z],rotation:[x,y,z],scale:[x,y,z],color:'accent'}).
+Only 3D objects also accept the theme-independent palette graphite, steel,
+porcelain, marine and brass. Use them for physical materials and preserve the
+same camera and scale across alternatives.
 Custom geometry: {kind:'mesh',vertices:[[x,y,z],...],indices:[[a,b,c],...]}
 or {kind:'line',points:[[x,y,z],...],width:1}. Rotations are radians.
 Camera: {eye:[5,4,6],target:[0,0,0],fov:45}. Use controls and state to change
@@ -137,7 +149,7 @@ title for the published visual. Never expose capability environment variables.
 "#;
 
 /// Shared by native MCP providers and the CLI introduction. Keep the SDK on demand.
-pub const PRESENTATION_GUIDANCE: &str = "Show ideas, brainstorming (including Superpowers), design choices, generated files and substantive code changes with native inline visuals by default, even without a request. Lead with the actual result. Use visual.showcase for side-by-side options, visual.file for real artifacts, or a small diagram or verified diff. Put caveats and required actions first. Give one short takeaway per option in the user's language. Keep details on demand. Honor text-only or code-only requests and skip routine chat and status updates.";
+pub const PRESENTATION_GUIDANCE: &str = "Show ideas, brainstorming (including Superpowers), design choices, generated files and substantive code changes with native inline visuals by default, even without a request. Lead with the actual result. Use visual.showcase for side-by-side options, visual.file for real artifacts, or a small diagram or verified diff. Put caveats and required actions first. Give one short takeaway per option in the user's language. Keep details on demand. For visual revisions show real, same-size before and after renders when available. Treat numbered marks on attached images as feedback locations. Honor text-only or code-only requests and skip routine chat and status updates.";
 
 /// Usage guidance for a provider that received the visual MCP server. Claude
 /// Code may defer MCP tools behind ToolSearch, so it is told how to load them.

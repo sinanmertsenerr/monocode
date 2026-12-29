@@ -58,6 +58,46 @@ pub enum ThemeColor {
     Series4,
     Series5,
     Series6,
+    /// Physical surfaces retain their identity in light and dark themes.
+    /// Only SceneObject opts in. Text, charts and controls remain semantic.
+    #[serde(skip)]
+    Material(Material),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Material {
+    Graphite,
+    Steel,
+    Porcelain,
+    Marine,
+    Brass,
+}
+
+mod scene_color {
+    use super::{Material, ThemeColor};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Paint {
+        Semantic(ThemeColor),
+        Surface(Material),
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ThemeColor, D::Error> {
+        Ok(match Paint::deserialize(d)? {
+            Paint::Semantic(token) => token,
+            Paint::Surface(material) => ThemeColor::Material(material),
+        })
+    }
+
+    pub fn serialize<S: Serializer>(paint: &ThemeColor, s: S) -> Result<S::Ok, S::Error> {
+        match paint {
+            ThemeColor::Material(material) => material.serialize(s),
+            color => color.serialize(s),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,6 +295,8 @@ pub enum Shape {
         y: f32,
         width: f32,
         height: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<f32>,
         color: ThemeColor,
     },
     Circle {
@@ -280,6 +322,8 @@ pub enum Shape {
         x: f32,
         y: f32,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<TextSize>,
         color: ThemeColor,
     },
 }
@@ -291,6 +335,7 @@ pub struct SceneObject {
     pub position: [f32; 3],
     pub rotation: [f32; 3],
     pub scale: [f32; 3],
+    #[serde(with = "scene_color")]
     pub color: ThemeColor,
 }
 
@@ -726,12 +771,21 @@ impl Shape {
                 y,
                 width,
                 height,
+                radius,
                 ..
             } => {
                 coordinate(*x)?;
                 coordinate(*y)?;
                 bounded(*width as f64, 0., 10_000., "rectangle width")?;
                 bounded(*height as f64, 0., 10_000., "rectangle height")?;
+                if let Some(radius) = radius {
+                    bounded(
+                        *radius as f64,
+                        0.,
+                        f64::from(width.min(*height)) / 2.,
+                        "corner radius",
+                    )?;
+                }
             }
             Self::Circle { x, y, radius, .. } => {
                 coordinate(*x)?;

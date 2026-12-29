@@ -99,9 +99,9 @@ impl VisualView {
                 let height = if play == "Sesi oynat" {
                     88.
                 } else if play == "Tasarımı aç" {
-                    stage.height(396.)
+                    self.media_height(stage, 396.)
                 } else {
-                    stage.height(310.)
+                    self.media_height(stage, 310.)
                 };
                 let status = live.status();
                 div()

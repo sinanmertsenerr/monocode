@@ -214,6 +214,43 @@ impl Slot {
             Some(Content::Model(_) | Content::Picture(_))
         )
     }
+    pub(super) fn storage_warning(&self) -> Option<&'static str> {
+        match self.result.as_ref()?.as_ref().ok()?.storage {
+            Storage::Restored => Some("Sohbetteki kopya · Kaynak silinmiş veya değişmiş"),
+            Storage::Failed => Some("Kopya saklanamadı"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn still(&self, node: &Node) -> Option<Arc<RenderImage>> {
+        let Node::File { path, poster, line } = node else {
+            return None;
+        };
+        let Request::File {
+            path: stored,
+            poster: cover,
+            line: row,
+        } = &self.request
+        else {
+            return None;
+        };
+        if path != stored
+            || cover != poster
+            || line != row
+            || self.model()
+            || !self.visual()
+            || (load::diagram(path) && self.dark == crate::theme::is_light())
+        {
+            return None;
+        }
+        let file = self.result.as_ref()?.as_ref().ok()?;
+        // Compare decoded pixels only. Never run, seek or sample live players.
+        let Content::Picture(image) = &file.content else {
+            return None;
+        };
+        (!file.animated).then(|| image.clone())
+    }
+
     fn release(&self, cx: &mut App) {
         self.motion.release(cx);
         if let Some(Ok(artifact)) = &self.result
@@ -226,7 +263,7 @@ impl Slot {
     }
 }
 
-fn contain(bounds: Bounds<Pixels>, width: i32, height: i32) -> Bounds<Pixels> {
+pub(super) fn contain(bounds: Bounds<Pixels>, width: i32, height: i32) -> Bounds<Pixels> {
     let scale = (bounds.size.width.as_f32() / width.max(1) as f32)
         .min(bounds.size.height.as_f32() / height.max(1) as f32);
     let fitted = size(px(width as f32 * scale), px(height as f32 * scale));
@@ -269,6 +306,7 @@ impl VisualView {
     }
     pub(super) fn clear_previews(&mut self, cx: &mut App) {
         self.checks.clear();
+        self.deltas.clear();
         for (_, slot) in self.previews.drain() {
             slot.release(cx)
         }
@@ -438,6 +476,7 @@ impl VisualView {
             match alternate.as_ref().unwrap_or(&file.content) {
                 Content::Picture(image) => {
                     let open = image_lightbox::Open {
+                        session: self.session,
                         source: file
                             .original
                             .clone()
@@ -450,7 +489,8 @@ impl VisualView {
                     };
                     let frame_id = format!("visual-picture-{key}");
                     let keyboard = open.clone();
-                    let height = stage.height(if self.width.get() < 360. { 200. } else { 286. });
+                    let height =
+                        self.media_height(stage, if self.width.get() < 360. { 200. } else { 286. });
                     let (raster, frame, playing) = self.previews[&key].motion.raster(image);
                     div()
                         .id(SharedString::from(frame_id.clone()))
@@ -538,7 +578,12 @@ impl VisualView {
                             visual_rect(i as f32 * 4., (160. - h) / 2., 2.7, h)
                         })
                         .collect();
-                    proof.wrap(drawing(peaks.len() as f32 * 4., 160., bars, stage))
+                    proof.wrap(drawing(
+                        peaks.len() as f32 * 4.,
+                        160.,
+                        bars,
+                        stage.height(160.),
+                    ))
                 }
                 Content::Code(code) => {
                     if code.source.lines().count() > 8 {
@@ -595,7 +640,7 @@ impl VisualView {
                     div()
                         .w_full()
                         .min_w_0()
-                        .min_h(px(stage.height(286.)))
+                        .min_h(px(self.media_height(stage, 286.)))
                         .flex()
                         .flex_col()
                         .justify_center()
@@ -704,6 +749,7 @@ fn visual_rect(x: f32, y: f32, width: f32, height: f32) -> Shape {
         y,
         width,
         height,
+        radius: None,
         color: ThemeColor::Accent,
     }
 }

@@ -1,6 +1,9 @@
 //! Perspective projection shared by the depth buffer and native GPUI paths.
 use monocode_core::visual::{Camera, Geometry, SceneObject, ThemeColor};
 
+mod lighting;
+use lighting::{Model, Studio};
+
 type Vec3 = [f32; 3];
 fn add(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -11,7 +14,7 @@ fn sub(a: Vec3, b: Vec3) -> Vec3 {
 fn mul(a: Vec3, s: f32) -> Vec3 {
     [a[0] * s, a[1] * s, a[2] * s]
 }
-fn dot(a: Vec3, b: Vec3) -> f32 {
+pub(super) fn dot(a: Vec3, b: Vec3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 fn cross(a: Vec3, b: Vec3) -> Vec3 {
@@ -48,6 +51,23 @@ pub(super) struct Orbit {
     pub pitch: f32,
     pub zoom: f32,
 }
+impl Orbit {
+    /// The focus toolbar uses exactly the same steps as keyboard navigation.
+    pub(super) fn adjust(&mut self, key: &str) -> bool {
+        match key {
+            "left" => self.yaw -= 0.12,
+            "right" => self.yaw += 0.12,
+            "up" => self.pitch = (self.pitch - 0.12).max(-1.45),
+            "down" => self.pitch = (self.pitch + 0.12).min(1.45),
+            "+" | "=" => self.zoom = (self.zoom / 1.2).max(0.15),
+            "-" => self.zoom = (self.zoom * 1.2).min(8.),
+            "0" => *self = Self::default(),
+            _ => return false,
+        }
+        true
+    }
+}
+
 impl Default for Orbit {
     fn default() -> Self {
         Self {
@@ -64,6 +84,8 @@ pub(super) struct Face {
     pub depth: f32,
     pub color: ThemeColor,
     pub light: f32,
+    pub model: usize,
+    pub normal: Vec3,
 }
 pub(super) struct Stroke {
     pub points: Vec<[f32; 2]>,
@@ -75,6 +97,8 @@ pub(super) struct Projection {
     pub faces: Vec<Face>,
     pub strokes: Vec<Stroke>,
     pub order: Vec<Surface>,
+    pub models: Vec<Model>,
+    pub studio: Studio,
 }
 pub(super) enum Surface {
     Face(usize),
@@ -119,6 +143,10 @@ impl Lens {
     }
     fn depth(&self, p: Vec3) -> f32 {
         dot(sub(p, self.eye), self.forward)
+    }
+    // Right-handed view space, with the camera looking down -Z.
+    fn direction(&self, v: Vec3) -> Vec3 {
+        [dot(v, self.right), dot(v, self.up), -dot(v, self.forward)]
     }
     fn project(&self, p: Vec3) -> [f32; 2] {
         let v = sub(p, self.eye);
@@ -185,11 +213,9 @@ fn triangles(g: &Geometry) -> Vec<[Vec3; 3]> {
         Geometry::Sphere => {
             let mut out = Vec::new();
             let p = |a: f32, b: f32| {
-                [
-                    0.5 * a.sin() * b.cos(),
-                    0.5 * a.cos(),
-                    0.5 * a.sin() * b.sin(),
-                ]
+                // Close the poles exactly, even for very small triangles.
+                let radius = 0.5 * a.sin().max(0.);
+                [radius * b.cos(), 0.5 * a.cos(), radius * b.sin()]
             };
             for lat in 0..16 {
                 for lon in 0..24 {
@@ -258,7 +284,8 @@ pub(super) fn project(
     let mut faces = Vec::new();
     let mut strokes = Vec::new();
     let mut triangle_budget = 24_000usize;
-    let light = unit([-0.4, 0.8, 0.6]);
+    let studio = Studio::new(&lens, camera);
+    let mut models = Vec::new();
     for object in objects {
         if let Geometry::Line { points, width } = &object.geometry {
             // Clip each segment separately; do not bridge segments hidden behind the camera.
@@ -281,6 +308,8 @@ pub(super) fn project(
             }
             continue;
         }
+        let model = models.len();
+        let frame = Model::new(&lens, object, &studio);
         for triangle in triangles(&object.geometry) {
             if triangle_budget == 0 {
                 break;
@@ -288,13 +317,13 @@ pub(super) fn project(
             triangle_budget -= 1;
             let triangle = triangle.map(|p| transform(p, object));
             let normal = cross(sub(triangle[1], triangle[0]), sub(triangle[2], triangle[0]));
-            if dot(normal, normal) < 0.00000001 {
+            let area_squared = dot(normal, normal);
+            if !area_squared.is_normal() {
                 continue;
             }
             // Meshes and planes may intentionally be open/two-sided.
-            if !matches!(object.geometry, Geometry::Plane | Geometry::Mesh { .. })
-                && dot(normal, sub(lens.eye, triangle[0])) <= 0.
-            {
+            let back = dot(normal, sub(lens.eye, triangle[0])) <= 0.;
+            if back && !matches!(object.geometry, Geometry::Plane | Geometry::Mesh { .. }) {
                 continue;
             }
             let points = lens.clip(&triangle);
@@ -306,13 +335,20 @@ pub(super) fn project(
             for (slot, p) in inv_z.iter_mut().zip(&points) {
                 *slot = lens.depth(*p).max(0.01).recip();
             }
+            let sign = if back { -1. } else { 1. };
+            let normal = lens.direction(mul(normal, sign / area_squared.sqrt()));
             faces.push(Face {
                 inv_z,
                 points: points.iter().map(|p| lens.project(*p)).collect(),
                 depth,
                 color: object.color,
-                light: 0.3 + 0.7 * dot(unit(normal), light).max(0.),
+                light: studio.vector_light(&frame, normal),
+                normal,
+                model,
             });
+        }
+        if faces.last().is_some_and(|face| face.model == model) {
+            models.push(frame);
         }
     }
     faces.sort_by(|a, b| b.depth.total_cmp(&a.depth));
@@ -332,6 +368,8 @@ pub(super) fn project(
         faces,
         strokes,
         order: order.into_iter().map(|(_, surface)| surface).collect(),
+        models,
+        studio,
     }
 }
 
@@ -398,6 +436,38 @@ mod tests {
         assert_ne!(a.faces[0].points, b.faces[0].points);
     }
     #[test]
+    fn rotated_ellipsoid_uses_the_inverse_transpose_of_its_scale() {
+        let ellipsoid = SceneObject {
+            geometry: Geometry::Sphere,
+            rotation: [0., 0., std::f32::consts::FRAC_PI_2],
+            scale: [2., 1., 1.],
+            ..cube()
+        };
+        let c = Camera {
+            eye: [0., 0., 3.],
+            ..camera()
+        };
+        let p = project(&[ellipsoid], &c, Orbit::default(), 256., 256.);
+        // y² + 4z² = 1 at (0, 0.8, 0.3). Its normal is parallel to (0, 2, 3).
+        let n = p.models[0].normal([0., 0.8, -2.7], [0., 0., 1.]);
+        assert!(dot(n, unit([0., 2., 3.])) > 0.9999);
+    }
+    #[test]
+    fn thin_cylinder_walls_stay_smooth_even_when_the_rim_is_narrower_than_a_facet() {
+        let disc = SceneObject {
+            geometry: Geometry::Cylinder,
+            scale: [1., 0.005, 1.],
+            ..cube()
+        };
+        let c = Camera {
+            eye: [0., 0., 3.],
+            ..camera()
+        };
+        let p = project(&[disc], &c, Orbit::default(), 256., 256.);
+        let normal = p.models[0].normal([0.02, 0., -2.502], [0.098, 0., 0.995]);
+        assert!((normal[0] - 0.0401).abs() < 0.001);
+    }
+    #[test]
     fn near_plane_clips_intersecting_triangles_without_infinities() {
         let lens = Lens::new(
             &Camera {
@@ -426,21 +496,36 @@ mod depth_tests {
     use super::*;
     #[test]
     fn overlapping_triangles_switch_visibility_per_pixel_independent_of_draw_order() {
-        let triangle = |color, z| Face {
-            points: vec![[0., 0.], [80., 0.], [0., 80.]],
-            depth: 5.,
-            inv_z: z,
+        let camera = Camera {
+            eye: [0.; 3],
+            target: [0., 0., -1.],
+            fov: 90.,
+        };
+        // Project both triangles onto the same 80x80 right triangle.
+        let triangle = |color, left: f32, right: f32| SceneObject {
+            geometry: Geometry::Mesh {
+                vertices: vec![
+                    [-left, left, -left],
+                    [right, right, -right],
+                    [-left, -left, -left],
+                ],
+                indices: vec![[0, 1, 2]],
+            },
+            position: [0.; 3],
+            rotation: [0.; 3],
+            scale: [1.; 3],
             color,
-            light: 1.,
         };
-        let mut projection = Projection {
-            faces: vec![
-                triangle(ThemeColor::Negative, [1., 0.2, 1., 0.]),
-                triangle(ThemeColor::Positive, [0.2, 1., 0.2, 0.]),
+        let mut projection = project(
+            &[
+                triangle(ThemeColor::Negative, 1., 5.),
+                triangle(ThemeColor::Positive, 5., 1.),
             ],
-            strokes: Vec::new(),
-            order: Vec::new(),
-        };
+            &camera,
+            Orbit::default(),
+            80.,
+            80.,
+        );
         let raster = projection.raster([80., 80.], 1.).unwrap();
         let pixels = raster.as_bytes(0).unwrap();
         let at = |x: usize| &pixels[(80 * 4 + x) * 4..][..4];

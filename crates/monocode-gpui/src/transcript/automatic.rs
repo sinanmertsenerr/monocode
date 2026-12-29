@@ -7,6 +7,8 @@ use monocode_core::{
 };
 use serde_json::Value;
 
+mod effects;
+
 const MAX_FILES: usize = 64;
 
 pub(super) fn explain(answer: &str, tools: &[&ToolCall]) -> Option<Node> {
@@ -385,6 +387,14 @@ struct Edit {
     repeated: bool,
 }
 
+#[derive(Default)]
+struct Inventory {
+    files: Vec<Edit>,
+    // A filtered path or an incomplete record must not make a turn look
+    // like an unambiguous single edit (or a matched pair of images).
+    ambiguous: bool,
+}
+
 impl Edit {
     fn media(&self) -> bool {
         self.action != Action::Delete
@@ -432,16 +442,22 @@ impl Edit {
 }
 
 fn edits(tools: &[&ToolCall]) -> Option<Node> {
-    let mut files = Vec::new();
+    let mut inventory = Inventory::default();
     for tool in tools {
-        if tool.state == ToolState::Completed && tool.input.len() <= 512 * 1024 {
-            collect(tool, &mut files);
-            // Avoid showing a partial inventory as the complete turn.
-            if files.len() > MAX_FILES {
-                return None;
-            }
+        if tool.state != ToolState::Completed {
+            continue;
+        }
+        if tool.input.len() > 512 * 1024 {
+            inventory.ambiguous = true;
+            continue;
+        }
+        collect(tool, &mut inventory);
+        // Avoid showing a partial inventory as the complete turn.
+        if inventory.files.len() > MAX_FILES {
+            return None;
         }
     }
+    let mut files = inventory.files;
     if files.is_empty() {
         return None;
     }
@@ -449,8 +465,12 @@ fn edits(tools: &[&ToolCall]) -> Option<Node> {
     // not competing designs. Put the artifacts first in stable turn order.
     files.sort_by_key(|file| !file.media());
     let compare = files.get(1).is_some_and(Edit::media);
-    let mut items = Vec::new();
-    for file in files.iter().take(4) {
+    let mut items = if inventory.ambiguous {
+        Vec::new()
+    } else {
+        effects::leading_items(&files).unwrap_or_default()
+    };
+    for file in files.iter().take(4).skip(items.len()) {
         let name = file.path.rsplit(['/', '\\']).next()?;
         let duplicate = files.iter().any(|other| {
             other.path != file.path && other.path.rsplit(['/', '\\']).next() == Some(name)
@@ -480,11 +500,18 @@ fn field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| obj[*key].as_str())
 }
 
-fn collect(tool: &ToolCall, files: &mut Vec<Edit>) {
+fn collect(tool: &ToolCall, inventory: &mut Inventory) {
     let name = tool.name.to_ascii_lowercase();
     if matches!(
         name.as_str(),
-        "bash" | "shell" | "commandexecution" | "exec_command" | "read" | "read_file"
+        "bash"
+            | "shell"
+            | "commandexecution"
+            | "exec_command"
+            | "run_command"
+            | "shell_command"
+            | "read"
+            | "read_file"
     ) {
         return;
     }
@@ -520,6 +547,10 @@ fn collect(tool: &ToolCall, files: &mut Vec<Edit>) {
         return;
     }
     let args = input.get("rawInput").unwrap_or(&input);
+    inventory.ambiguous |= matches!(name.as_str(), "multiedit" | "notebookedit")
+        || args["replace_all"] == true
+        || args["replaceAll"] == true
+        || args["edits"].is_array();
     if name == "filechange"
         && let Some(changes) = args.as_array().or_else(|| args["changes"].as_array())
     {
@@ -529,15 +560,22 @@ fn collect(tool: &ToolCall, files: &mut Vec<Edit>) {
                 let action = match kind["type"].as_str().or_else(|| kind.as_str()) {
                     Some("delete") => Action::Delete,
                     Some("add") => Action::Create,
-                    _ => Action::Edit,
+                    Some("update") | None => Action::Edit,
+                    Some(_) => {
+                        inventory.ambiguous = true;
+                        Action::Edit
+                    }
                 };
+                inventory.ambiguous |= !kind["move_path"].is_null() || !kind["movePath"].is_null();
                 record(
-                    files,
+                    inventory,
                     path,
                     action,
                     change["diff"].as_str().unwrap_or_default(),
                     None,
                 );
+            } else {
+                inventory.ambiguous = true;
             }
         }
         return;
@@ -548,16 +586,18 @@ fn collect(tool: &ToolCall, files: &mut Vec<Edit>) {
     if !matches!(name.as_str(), "write" | "write_file")
         && patch.trim_start().starts_with("*** Begin Patch")
     {
-        patch_files(patch, files);
+        patch_files(patch, inventory);
         return;
     }
-    let mut paths = args["paths"]
+    let listed = args["paths"]
         .as_array()
-        .or_else(|| display["paths"].as_array())
+        .or_else(|| display["paths"].as_array());
+    let mut paths = listed
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
+    inventory.ambiguous |= listed.is_some_and(|list| list.len() != paths.len());
     if paths.is_empty() {
         if let Some(path) = field(
             args,
@@ -574,6 +614,13 @@ fn collect(tool: &ToolCall, files: &mut Vec<Edit>) {
         } else if let Some(locations) = display["locations"].as_array() {
             paths.extend(locations.iter().filter_map(|loc| loc["path"].as_str()));
         }
+    }
+    if let [path] = paths.as_slice() {
+        inventory.ambiguous |= display["locations"].as_array().is_some_and(|locations| {
+            locations
+                .iter()
+                .any(|loc| loc["path"].as_str() != Some(*path))
+        });
     }
     let action = if matches!(name.as_str(), "write" | "write_file") || display["kind"] == "write" {
         Action::Write(args["content"].as_str().map(|s| s.lines().count()))
@@ -596,26 +643,43 @@ fn collect(tool: &ToolCall, files: &mut Vec<Edit>) {
             } else {
                 rest
             };
-            record(files, path, action, diff, None);
+            record(inventory, path, action, diff, None);
         }
     } else if let [path] = paths.as_slice() {
         let counts = display["additions"]
             .as_u64()
             .zip(display["deletions"].as_u64())
             .map(|(a, d)| (a as usize, d as usize));
+        inventory.ambiguous |= counts.is_none()
+            && (!display["additions"].is_null() || !display["deletions"].is_null());
+        let recorded = if display["detail"] == "diff" || tool.output.starts_with("@@ ") {
+            Some(tool.output.as_str())
+        } else {
+            field(args, &["diff", "patch"])
+        };
         let replacement;
-        let diff = if display["detail"] == "diff" || tool.output.starts_with("@@ ") {
-            &tool.output
-        } else if let Some(diff) = field(args, &["diff", "patch"]) {
-            diff
+        let diff = if let Some(recorded) = recorded {
+            recorded
         } else {
             replacement = replacement_diff(args).unwrap_or_default();
             &replacement
         };
-        record(files, path, action, diff, counts);
+        record(inventory, path, action, diff, counts);
+        // Providers can persist both the intended replacement and a result
+        // hunk. Only reconcile them when this could still be the sole edit.
+        if recorded.is_some()
+            && !inventory.ambiguous
+            && let [file] = inventory.files.as_slice()
+            && file.counts == Some((1, 1))
+            && file.excerpt.is_some()
+            && let Some(expected) = replacement_diff(args)
+        {
+            inventory.ambiguous = file.excerpt != excerpt(&expected);
+        }
     } else {
+        inventory.ambiguous |= paths.is_empty();
         for path in paths {
-            record(files, path, action, "", None);
+            record(inventory, path, action, "", None);
         }
     }
 }
@@ -634,9 +698,10 @@ fn replacement_diff(input: &Value) -> Option<String> {
     Some(diff.unified_diff().context_radius(0).to_string())
 }
 
-fn patch_files(patch: &str, files: &mut Vec<Edit>) {
+fn patch_files(patch: &str, inventory: &mut Inventory) {
     let mut lines = patch.trim().lines();
     if lines.next() != Some("*** Begin Patch") || lines.next_back() != Some("*** End Patch") {
+        inventory.ambiguous = true;
         return;
     }
     let mut file = None;
@@ -655,13 +720,13 @@ fn patch_files(patch: &str, files: &mut Vec<Edit>) {
             });
         if let Some(header) = header {
             if let Some((path, action)) = file {
-                record(files, path, action, &diff, None);
+                record(inventory, path, action, &diff, None);
             }
             file = Some(header);
             diff.clear();
         } else if let Some(to) = line.strip_prefix("*** Move to: ") {
             if let Some((old, Action::Edit)) = file {
-                files.retain(|entry| entry.path != old);
+                inventory.files.retain(|entry| entry.path != old);
                 file = Some((to, Action::Move));
             }
         } else {
@@ -670,17 +735,18 @@ fn patch_files(patch: &str, files: &mut Vec<Edit>) {
         }
     }
     if let Some((path, action)) = file {
-        record(files, path, action, &diff, None);
+        record(inventory, path, action, &diff, None);
     }
 }
 
 fn record(
-    files: &mut Vec<Edit>,
+    inventory: &mut Inventory,
     path: &str,
     action: Action,
     diff: &str,
     counts: Option<(usize, usize)>,
 ) {
+    let files = &mut inventory.files;
     let path = path.strip_prefix("./").unwrap_or(path);
     if files.len() > MAX_FILES
         || validate_file_reference(path).is_err()
@@ -707,7 +773,9 @@ fn record(
                 "pem" | "pfx" | "p12" | "key"
             )
         })
+        || monocode_core::mono::memory::redact(path) != path
     {
+        inventory.ambiguous = true;
         return;
     }
     let action = if diff.lines().any(|line| line == "+++ /dev/null") {
@@ -732,6 +800,9 @@ fn record(
     };
     if action != Action::Delete && !file.media() {
         file.excerpt = excerpt(diff);
+        if action == Action::Edit && counts == Some((1, 1)) && file.excerpt.is_some() {
+            inventory.ambiguous |= truncated || !effects::single_hunk(path, diff);
+        }
     }
     if let Some(previous) = previous {
         *previous = file;
@@ -763,7 +834,8 @@ fn excerpt(diff: &str) -> Option<String> {
         return None;
     }
     // Don't promote credentials into a preview, including JSON quoted keys.
-    let lower = source.to_ascii_lowercase();
+    let lower = source.replace('İ', "i").to_lowercase();
+    let compact = lower.replace(['_', '-'], "");
     let sensitive = [
         "password",
         "passwd",
@@ -772,27 +844,49 @@ fn excerpt(diff: &str) -> Option<String> {
         "bearer ",
         "token",
         "apikey",
-        "api_key",
-        "api-key",
+        "passcode",
+        "passphrase",
+        "privatekey",
+        "accesskey",
+        "authcode",
+        "securitycode",
+        "verificationcode",
+        "pincode",
+        "otpcode",
+        "credential",
+        "parola",
+        "şifre",
+        "sifre",
     ]
     .iter()
-    .any(|key| lower.contains(key));
+    .any(|key| compact.contains(key))
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| matches!(word, "pin" | "otp" | "pwd" | "totp" | "cvv" | "cvc"))
+        || source.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            ["Pin", "PIN", "Otp", "OTP", "Pwd", "CVV"]
+                .iter()
+                .any(|suffix| word.ends_with(suffix))
+        });
     (!sensitive && monocode_core::mono::memory::redact(&source) == source).then_some(source)
 }
+
+#[cfg(test)]
+mod effects_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    fn completed(name: &str, input: serde_json::Value) -> ToolCall {
+    pub(super) fn completed(name: &str, input: serde_json::Value) -> ToolCall {
         let mut tool = ToolCall::new("edit", name);
         tool.input = input.to_string();
         tool.state = ToolState::Completed;
         tool
     }
 
-    fn showcase(answer: &str, tools: &[&ToolCall]) -> (Vec<ShowcaseItem>, bool) {
+    pub(super) fn showcase(answer: &str, tools: &[&ToolCall]) -> (Vec<ShowcaseItem>, bool) {
         let tree = explain(answer, tools).expect("expected a native explanation");
         tree.validate().unwrap();
         let Node::Showcase { items, compare, .. } = tree else {

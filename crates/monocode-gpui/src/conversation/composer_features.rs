@@ -179,6 +179,49 @@ impl Conversation {
         })
         .detach();
     }
+    pub(crate) fn visual_feedback_paths(&self, cx: &gpui::App) -> Result<Vec<PathBuf>, String> {
+        let input = self.input.read(cx);
+        if self.summary.archived || input.is_read_only() || input.is_composing() || self.attaching {
+            return Err("Mesaj alanı şu an meşgul. Tekrar dene.".into());
+        }
+        if self.attachments.len() >= monocode_core::composer::MAX_ATTACHMENTS {
+            return Err("Ek sınırına ulaştın. Önce bir eki kaldır.".into());
+        }
+        Ok(self.attachments.clone())
+    }
+
+    /// Append atomically to the current draft, leaving pasted folds, existing
+    /// attachments and IME input untouched. Only a later user action can send.
+    pub(crate) fn add_visual_feedback(
+        &mut self,
+        original: &[PathBuf],
+        path: &Path,
+        note: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.visual_feedback_paths(cx)? != original {
+            return Err("Ekler değişti. İşaretli görseli yeniden ekle.".into());
+        }
+        self.input.update(cx, |input, cx| {
+            let at = input.content.len();
+            let addition = if at == 0 {
+                note.to_owned()
+            } else {
+                format!("\n\n{note}")
+            };
+            if !input.can_append_caption(&addition) {
+                return Err("Taslak dolu. İşaretleri eklemek için metni kısalt.".to_owned());
+            }
+            input.replace_completion(at..at, &addition, window, cx);
+            Ok::<_, String>(())
+        })?;
+        self.attachments.push(path.to_owned());
+        self.attachment_error = None;
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn paste_attachments(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(clipboard) = cx.read_from_clipboard() else {
             return false;
@@ -368,6 +411,7 @@ impl Conversation {
                         }));
                     if image {
                         let preview = crate::image_lightbox::Open {
+                            session: Some(self.summary.id),
                             source: crate::image_lightbox::Source::Path(path.clone()),
                             alt: label.clone().into(),
                         };

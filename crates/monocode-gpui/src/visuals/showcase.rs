@@ -12,6 +12,8 @@ pub(super) struct State {
     pair: [usize; 2],
     comparing: bool,
     expanded: u8,
+    pub(super) layout: comparison::Layout,
+    pub(super) split: f32,
 }
 
 impl State {
@@ -22,6 +24,8 @@ impl State {
             pair: [selected, usize::from(selected == 0 && count > 1)],
             comparing: compare && count > 1,
             expanded: 0,
+            layout: comparison::Layout::Pair,
+            split: 0.5,
         }
     }
 
@@ -33,6 +37,8 @@ impl State {
         if self.comparing {
             // Keep the focused item as the reference while trying alternatives.
             self.pair = [self.focus, index];
+            self.layout = comparison::Layout::Pair;
+            self.split = 0.5;
         } else {
             if !self.pair.contains(&index) {
                 self.pair = [index, self.focus];
@@ -74,7 +80,7 @@ impl VisualView {
             }))
     }
 
-    fn choice_action(
+    pub(super) fn choice_action(
         &self,
         key: &str,
         suffix: &str,
@@ -143,6 +149,21 @@ impl VisualView {
         } else {
             Stage::Standard
         };
+        let (switcher, combined) = if state.comparing {
+            let [a, b] = state.pair.map(|i| {
+                self.previews
+                    .get(&format!("{key}/{}", i * 2))
+                    .and_then(|slot| slot.still(&items[i].view))
+            });
+            if let (Some(a), Some(b)) = (a, b) {
+                let titles = state.pair.map(|i| items[i].title.as_str());
+                self.comparison(key, [a, b], titles, state, cx)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         for &i in visible {
             let item = &items[i];
             let label = item.title.clone();
@@ -154,8 +175,18 @@ impl VisualView {
                     .previews
                     .get(&view_key)
                     .is_some_and(preview::Slot::visual);
-            let preview = self.node_in(&item.view, view_key, stage, cx);
-            let mut frame = div().relative().w_full().min_w_0().child(preview);
+            let mut frame = div().relative().w_full().min_w_0();
+            if combined.is_some() {
+                self.checks.forget(&view_key);
+                self.active.insert(view_key);
+            } else {
+                frame = frame.child(self.node_in(&item.view, view_key, stage, cx));
+            }
+            let mark = if combined.is_none() && !matches!(stage, Stage::Standard) {
+                self.mark_button(&format!("{key}/{}", 2 * i), &label, cx)
+            } else {
+                None
+            };
             let mut title = div()
                 .min_w_0()
                 .w_full()
@@ -172,6 +203,7 @@ impl VisualView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(label.clone()),
                 );
+            title = title.children(mark);
             if state.comparing {
                 let zoom = self
                     .choice_action(
@@ -190,7 +222,7 @@ impl VisualView {
                     .px_0()
                     .rounded_lg()
                     .child(crate::theme::icon("external-link", 18.).text_color(content(1.)));
-                if overlay {
+                if overlay && combined.is_none() && self.focus.is_none() {
                     frame = frame.child(
                         div()
                             .absolute()
@@ -229,7 +261,19 @@ impl VisualView {
                     )
                 },
             );
-            item_body = if text_first {
+            item_body = if combined.is_some() {
+                let warning = self
+                    .previews
+                    .get(&format!("{key}/{}", 2 * i))
+                    .and_then(preview::Slot::storage_warning);
+                item_body.child(caption).children(warning.map(|warning| {
+                    div()
+                        .debug_selector(|| "compare-storage-warning".into())
+                        .text_size(px(14.))
+                        .text_color(content(0.88))
+                        .child(warning)
+                }))
+            } else if text_first {
                 item_body.child(caption).child(frame)
             } else {
                 item_body.child(frame).child(caption)
@@ -282,6 +326,8 @@ impl VisualView {
             .gap_3()
             .min_w_0()
             .w_full()
+            .children(switcher)
+            .children(combined)
             .child(columns);
         if linked {
             body = body.child(self.camera_controls(key, true, cx));
