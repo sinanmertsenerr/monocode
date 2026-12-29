@@ -468,3 +468,143 @@ fn unsupported_platform_keeps_the_summary_and_never_starts_audio(cx: &mut gpui::
         assert!(view.speech.error().is_none());
     });
 }
+
+#[test]
+fn only_the_original_outcome_and_warning_survive_a_wrong_model_choice() {
+    use crate::visuals::intelligence::{Layout, Plan};
+    let input = super::prose::Picks::for_ranking(
+        "Giriş eski görünüyordu. **Sonuç:** Mesajlar artık çevrimdışı açılıyor. Uyarı: Kayıtlar henüz eşitlenmedi."
+    ).unwrap();
+    let plan = Plan {
+        primary: 0,
+        related: vec![1, 2],
+        layout: Layout::Summary,
+        on_device: true,
+    };
+    let digest = super::semantic::digest(&input, &plan).unwrap();
+    assert_eq!(
+        digest.summary,
+        "Mesajlar artık çevrimdışı açılıyor. Uyarı: Kayıtlar henüz eşitlenmedi."
+    );
+    assert!(digest.tree.validate().is_ok());
+    assert!(super::semantic::digest(&input, &Plan { primary: 5, ..plan }).is_none());
+}
+
+#[test]
+fn narrative_ranking_excludes_hidden_sensitive_and_incomplete_sentences() {
+    let text = "İlk cümle tamamlandı.\n\n`Password`: deneme123\n\n<details>Özel değer.</details>\n\nBu kodu `run` dene.\n\nSırada rapor var.\n\n";
+    let extended = format!("{text}{} artık sorun yaratmaz.", "uzun ".repeat(1800));
+    let input = super::prose::Picks::for_ranking(&extended).unwrap();
+    assert_eq!(input.lines, ["İlk cümle tamamlandı.", "Sırada rapor var."]);
+    assert!(!input.complete);
+    assert!(super::semantic::story(&extended).is_none());
+}
+
+#[test]
+fn narrative_story_preserves_an_ordered_series_or_two_alternatives() {
+    let choices = "İlk seçenek yerel aramayı kullanır. İkinci seçenek uzak dizini tarar.";
+    let Node::Showcase { items, compare, .. } = super::semantic::story(choices).unwrap() else {
+        panic!()
+    };
+    assert!(compare);
+    assert_eq!(items.len(), 2);
+    assert!(
+        matches!(&items[1].view, Node::Card {children,..} if matches!(&children[0],Node::Text{text,..} if text=="İkinci seçenek uzak dizini tarar."))
+    );
+    let steps =
+        "Önce ayarları dışarı aktar. Ardından yeni sürümü kur. Son olarak ayarları geri yükle.";
+    let Node::Grid { children, .. } = super::semantic::story(steps).unwrap() else {
+        panic!()
+    };
+    assert_eq!(children.len(), 3);
+    for text in [
+        "Güzel. Tamam.",
+        "Bugün rüzgâr var. Ben yürüyüşe çıktım.",
+        "Önce yükle. `Password`: deneme123. Sonra temizle.",
+        "Birinci seçenek çabuk. Üçüncü seçenek uygun.",
+    ] {
+        assert!(super::semantic::story(text).is_none(), "{text}");
+    }
+}
+
+#[gpui::test]
+fn semantic_outcome_updates_the_open_brief_and_drops_stale_work(cx: &mut gpui::TestAppContext) {
+    use crate::visuals::VisualView;
+    use gpui::AppContext;
+    let answer = "Kıyıda rüzgâr esiyor. Bağlantı gecikmesi arttı. Bağlantı gecikmesi önbellek kapasitesini etkiliyor. Önbellek kapasitesi azaldı.";
+    let entity = cx.new(|cx| VisualView::media(text("Başlangıç"), cx));
+    entity.update(cx, |v, cx| v.set_reading(answer.to_string(), cx));
+    cx.run_until_parked();
+    entity.update(cx, |v, cx| {
+        assert_eq!(
+            v.summary,
+            "Bağlantı gecikmesi önbellek kapasitesini etkiliyor."
+        );
+        assert!(matches!(&v.tree, Some(Node::Text{text,..}) if text==&v.summary));
+        v.set_reading("Yeni sonuç burada. Bir uyarı var.".into(), cx);
+        v.set_reading("Son karar değişmedi.".into(), cx);
+    });
+    cx.run_until_parked();
+    entity.update(cx, |v, _| assert_eq!(v.summary, "Son karar değişmedi."));
+}
+
+#[test]
+fn ranking_preserves_failed_tests_and_a_warning_inside_a_procedure() {
+    use super::{prose::Picks, semantic::digest};
+    use crate::visuals::intelligence::{self, Layout, Plan};
+    let input =
+        Picks::for_ranking("İki test başarısız. Derleme tamamlandı. Derleme dosyaları hazır.")
+            .unwrap();
+    let misleading = Plan {
+        primary: 1,
+        related: vec![2],
+        layout: Layout::Summary,
+        on_device: true,
+    };
+    let result = digest(&input, &misleading).unwrap();
+    assert!(result.summary.contains("İki test başarısız."));
+    let lines = [
+        "Önce yedek al.",
+        "Sonra dosyayı değiştir.",
+        "Son olarak dikkat et, silme geri alınamaz.",
+    ];
+    let input = Picks::for_ranking(&lines.join(" ")).unwrap();
+    let result = digest(&input, &intelligence::quick(&input.lines).unwrap()).unwrap();
+    let Node::Grid { children, .. } = result.tree else {
+        panic!("steps should stay together")
+    };
+    assert_eq!(children.len(), lines.len());
+    for (i, item) in children.iter().enumerate() {
+        let Node::Card { children, .. } = item else {
+            panic!()
+        };
+        let Node::Text { text, color, .. } = children.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(text, lines[i]);
+        assert_eq!(*color == ThemeColor::Warning, i == 2);
+    }
+    assert_eq!(result.summary, lines.join(" "));
+}
+
+#[test]
+fn a_published_visual_can_be_narrated_without_sending_its_caption_or_path_to_the_model() {
+    let input = super::prose::Picks::for_ranking(
+        "İki tasarım hazır. Kareler farklı boyutlarda.\n\n![Kapak metni](visual:abcd)",
+    )
+    .unwrap();
+    assert_eq!(
+        input.lines,
+        ["İki tasarım hazır.", "Kareler farklı boyutlarda."]
+    );
+    assert!(input.can_analyze);
+    assert!(!input.complete);
+    for tail in ["Parola: özel değer", "<think>gizli</think>", "`run`"] {
+        let answer = format!("İki tasarım hazır. Kareler farklı boyutlarda.\n\n{tail}");
+        assert!(
+            !super::prose::Picks::for_ranking(&answer)
+                .unwrap()
+                .can_analyze
+        );
+    }
+}

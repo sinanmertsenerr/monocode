@@ -3,6 +3,8 @@ use super::{Node, VisualView};
 use gpui::Context;
 
 mod prose;
+mod semantic;
+pub(super) use semantic::Analysis;
 #[cfg(test)]
 mod tests;
 #[cfg(target_os = "macos")]

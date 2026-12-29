@@ -153,6 +153,7 @@ enum Body {
     Automatic {
         tree: Arc<monocode_core::visual::Node>,
         folds: bool,
+        narrative: bool,
     },
     Plain(SharedString),
     Interjection(monocode_core::transcript::Interjection),
@@ -1263,7 +1264,7 @@ impl TranscriptView {
         } else {
             let text = output.clone();
             let quote = output.clone();
-            if self.visual_session.is_some() {
+            if self.visual_session.is_some() && self.can_explain(turn) {
                 actions = actions.child(self.brief_button(turn, cx));
             }
             actions = actions
@@ -2402,7 +2403,7 @@ impl TranscriptView {
             metrics.is_some() || info.output_rate.and_then(monocode_core::speed::valid_rate).is_some();
         // Reserve the full icon strip before the sibling clock is laid out.
         // Intrinsic flex measurement otherwise reports only its widest button.
-        let brief = !output.is_empty() && self.visual_session.is_some();
+        let brief = !output.is_empty() && self.visual_session.is_some() && self.can_explain(turn);
         let strip_width = if output.is_empty() { 14. } else { 44. }
             + if brief { 50. } else { 0. }
             + if self.side_question { 0. } else { 52. }
@@ -3022,6 +3023,13 @@ impl TranscriptView {
                     .saturating_add(row.text.len());
             }
         }
+        // The final fragment may still be missing its negation. Mark the
+        // receipt before settling reveals or rebuilding any automatic cards.
+        if self.streaming
+            && let Some(turn) = self.active_turn()
+        {
+            self.turns.entry(turn).or_default().stopped = true;
+        }
         self.turn_tokens_cache.get_mut().clear();
         self.live_row_stats.clear();
         self.live_running_tools = 0;
@@ -3147,7 +3155,7 @@ impl TranscriptView {
             return;
         }
         if !visible {
-            self.stop_narration(cx);
+            self.suspend_visuals(cx);
         }
         self.selection.clear();
         let now = Instant::now();
@@ -4121,14 +4129,16 @@ impl TranscriptView {
                     && !self.side_question
                     && !(self.streaming && turn_end == self.source.len())
                     && !self.reveals.get(&at).is_some_and(PacedText::behind)
-                    && let Some(tree) = visuals::story(&self.source, turn, turn_end, &text)
+                    && self.can_explain(turn)
+                    && let Some((tree, narrative)) =
+                        visuals::display_story(&self.source, turn, turn_end, &text)
                     && let Some(offset) = self.rows[first..]
                         .iter()
                         .position(|r| matches!(r.body, Body::Markdown(_)))
                 {
                     // Preserve the original Markdown row keys for selection, search,
                     // copy, reveal timing and retained measurements.
-                    let folds = automatic::covers_answer(&text, &tree);
+                    let folds = !narrative && automatic::covers_answer(&text, &tree);
                     if folds && !self.expanded.contains(&at) {
                         self.rows.truncate(first + offset);
                     }
@@ -4139,6 +4149,7 @@ impl TranscriptView {
                             body: Body::Automatic {
                                 tree: Arc::new(tree),
                                 folds,
+                                narrative,
                             },
                             message,
                             first: false,
@@ -5322,7 +5333,11 @@ impl TranscriptView {
             Body::GitAction(card) => self.git_card_row(&card, message_start, cx),
             Body::RemotePlan(plan) => self.remote_plan_card(&plan, cx),
             Body::Visual(document) => self.visual_row(message_start, document, cx),
-            Body::Automatic { tree, folds } => self.automatic_row(row.key, tree, folds, cx),
+            Body::Automatic {
+                tree,
+                folds,
+                narrative,
+            } => self.automatic_row(row.key, tree, folds, narrative, cx),
             Body::Interjection(ref note) => {
                 let open = self.expanded.contains(&message_start);
                 let long = note.text.lines().count() > 4 || note.text.len() > 300;

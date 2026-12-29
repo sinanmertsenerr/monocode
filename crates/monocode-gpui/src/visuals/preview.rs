@@ -7,8 +7,11 @@ use std::{path::PathBuf, sync::Arc};
 
 mod animation;
 #[cfg(target_os = "macos")]
+mod blender;
+#[cfg(target_os = "macos")]
 mod live;
 mod load;
+mod motion;
 mod playback;
 mod snapshot;
 pub(crate) use load::media_extension;
@@ -164,25 +167,58 @@ pub(super) struct Slot {
     dark: bool,
     expanded: bool,
     using_mesh: bool,
-    motion: playback::Motion,
+    motion: motion::Motion,
     #[cfg(target_os = "macos")]
     live: Option<live::Live>,
     _work: Task<()>,
 }
 
+#[derive(Clone)]
+pub(super) struct Selection {
+    pub(super) raster: Arc<RenderImage>,
+    pub(super) frame: usize,
+}
+
+impl Selection {
+    pub(super) fn image(&self) -> Option<Arc<RenderImage>> {
+        // Copy a single BGRA frame only on activation, never in the paint loop.
+        if self.raster.frame_count() == 1 {
+            return Some(self.raster.clone());
+        }
+        let bytes = self.raster.as_bytes(self.frame)?;
+        let size = self.raster.size(self.frame);
+        let frame =
+            image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes.to_vec())?;
+        Some(Arc::new(RenderImage::new(vec![image::Frame::new(frame)])))
+    }
+}
+
 impl Slot {
+    #[cfg(target_os = "macos")]
+    fn player(&self) -> Option<&live::Live> {
+        self.live.as_ref().filter(|live| !live.expired())
+    }
+
+    pub(super) fn suspend(&mut self) -> bool {
+        let changed = self.motion.suspend();
+        #[cfg(target_os = "macos")]
+        let changed = self.live.take().is_some() || changed;
+        changed
+    }
+
     pub(super) fn failed(&self) -> bool {
         if self.motion.error.is_some() {
             return true;
         }
         #[cfg(target_os = "macos")]
-        if let Some(live) = &self.live {
+        if let Some(live) = self.player() {
             return matches!(live.status(), live::Status::Failed(_));
         }
         #[cfg(target_os = "macos")]
         if let Some(Ok(file)) = &self.result
             && let Some(path) = &file.path
-            && load::play_label(path, file.bytes).is_some()
+            && (load::play_label(path, file.bytes).is_some()
+                || load::blender_source(path, file.bytes))
         {
             return false;
         }
@@ -193,20 +229,23 @@ impl Slot {
             return true;
         }
         #[cfg(target_os = "macos")]
-        if let Some(live) = &self.live {
+        if let Some(live) = self.player() {
             return !live.displayed();
         }
         self.result.is_none() || matches!(self.content(), Some(Content::Info(_)))
     }
     fn content(&self) -> Option<&Content> {
-        Some(&self.result.as_ref()?.as_ref().ok()?.content)
+        self.motion
+            .picture
+            .as_ref()
+            .or_else(|| Some(&self.result.as_ref()?.as_ref().ok()?.content))
     }
     pub(super) fn model(&self) -> bool {
         self.using_mesh || matches!(self.content(), Some(Content::Model(_)))
     }
     pub(super) fn visual(&self) -> bool {
         #[cfg(target_os = "macos")]
-        if self.live.is_some() {
+        if self.player().is_some() {
             return false;
         }
         matches!(
@@ -223,6 +262,15 @@ impl Slot {
     }
 
     pub(super) fn still(&self, node: &Node) -> Option<Arc<RenderImage>> {
+        let file = self.result.as_ref()?.as_ref().ok()?;
+        // Never compare the moving frame of a clip against a still image.
+        if file.animated || self.motion.picture.is_some() {
+            return None;
+        }
+        self.markable(node).map(|selection| selection.raster)
+    }
+
+    pub(super) fn markable(&self, node: &Node) -> Option<Selection> {
         let Node::File { path, poster, line } = node else {
             return None;
         };
@@ -243,12 +291,13 @@ impl Slot {
         {
             return None;
         }
-        let file = self.result.as_ref()?.as_ref().ok()?;
-        // Compare decoded pixels only. Never run, seek or sample live players.
-        let Content::Picture(image) = &file.content else {
+        let Content::Picture(image) = self.content()? else {
             return None;
         };
-        (!file.animated).then(|| image.clone())
+        Some(Selection {
+            raster: image.clone(),
+            frame: self.motion.painted.get(),
+        })
     }
 
     fn release(&self, cx: &mut App) {
@@ -422,6 +471,12 @@ impl VisualView {
         {
             self.start_read(key.clone(), request, 0, cx);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(slot) = self.previews.get_mut(&key)
+            && slot.motion.refresh_still(cx)
+        {
+            self.checks.forget(&key);
+        }
         let slot = &self.previews[&key];
         let page = slot.page;
         let expanded = slot.expanded;
@@ -448,6 +503,12 @@ impl VisualView {
         let label = match file.storage {
             Storage::Restored => "Sohbetteki kopya · Kaynak silinmiş veya değişmiş".to_owned(),
             Storage::Failed => format!("Kopya saklanamadı · {}", info_line(&file)),
+            _ if self.previews[&key].motion.picture.is_some() => file
+                .path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.label.clone()),
             _ => info_line(&file),
         };
         let mut tools = div()
@@ -473,25 +534,49 @@ impl VisualView {
                 proof.wrap(live)
             }
         } else {
-            match alternate.as_ref().unwrap_or(&file.content) {
+            match alternate
+                .as_ref()
+                .or(self.previews[&key].motion.picture.as_ref())
+                .unwrap_or(&file.content)
+            {
                 Content::Picture(image) => {
-                    let open = image_lightbox::Open {
-                        session: self.session,
-                        source: file
-                            .original
-                            .clone()
-                            .map(|path| image_lightbox::Source::Original {
+                    let motion = &self.previews[&key].motion;
+                    let (raster, frame, playing) = motion.raster(image);
+                    let painted_frame = motion.painted.clone();
+                    let selection = Selection {
+                        raster: raster.clone(),
+                        frame,
+                    };
+                    let session = self.session;
+                    let original = file
+                        .original
+                        .clone()
+                        .filter(|_| !file.animated && motion.picture.is_none());
+                    let alt = SharedString::from(label.clone());
+                    let open = move |window: &mut Window, cx: &mut App| {
+                        let Some(image) = selection.image() else {
+                            return;
+                        };
+                        let source = match original.clone() {
+                            Some(path) => image_lightbox::Source::Original {
                                 path,
-                                fallback: image.clone(),
-                            })
-                            .unwrap_or_else(|| image_lightbox::Source::Preview(image.clone())),
-                        alt: label.clone().into(),
+                                fallback: image,
+                            },
+                            None => image_lightbox::Source::Preview(image),
+                        };
+                        window.dispatch_action(
+                            Box::new(image_lightbox::Open {
+                                session,
+                                source,
+                                alt: alt.clone(),
+                            }),
+                            cx,
+                        );
                     };
                     let frame_id = format!("visual-picture-{key}");
                     let keyboard = open.clone();
                     let height =
                         self.media_height(stage, if self.width.get() < 360. { 200. } else { 286. });
-                    let (raster, frame, playing) = self.previews[&key].motion.raster(image);
                     div()
                         .id(SharedString::from(frame_id.clone()))
                         .debug_selector(move || frame_id.clone())
@@ -529,6 +614,9 @@ impl VisualView {
                                         .is_ok();
                                     let visible =
                                         painted && window.painted_primitive_count() > before;
+                                    if visible {
+                                        painted_frame.set(frame);
+                                    }
                                     proof.record(fitted, visible, window);
                                     if playing && visible && window.is_visible() {
                                         window.request_animation_frame();
@@ -538,12 +626,12 @@ impl VisualView {
                             .size_full(),
                         )
                         .on_click(move |_, window, cx| {
-                            window.dispatch_action(Box::new(open.clone()), cx);
+                            open(window, cx);
                             cx.stop_propagation()
                         })
                         .on_key_down(move |e, window, cx| {
                             if activated(e) {
-                                window.dispatch_action(Box::new(keyboard.clone()), cx);
+                                keyboard(window, cx);
                                 cx.stop_propagation()
                             }
                         })

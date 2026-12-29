@@ -27,6 +27,29 @@ pub(super) fn readable(text: &str) -> bool {
 pub(super) struct Picks {
     main: Option<(Cue, String)>,
     warning: Option<(Cue, String)>,
+    collect: Option<Vec<String>>,
+    omitted: bool,
+}
+
+/// Only these already filtered statements may cross the analysis boundary.
+/// In particular there is no access to the source transcript, files or tools.
+pub(super) struct Input {
+    pub(super) lines: Vec<String>,
+    pub(super) complete: bool,
+    pub(super) can_analyze: bool,
+    pub(super) preferred: Option<String>,
+    pub(super) warning: Option<String>,
+}
+
+impl Input {
+    pub(super) fn narration(&self, main: &str) -> String {
+        Picks {
+            main: Some((Cue::Prose, main.to_owned())),
+            warning: self.warning.clone().map(|line| (Cue::Warning, line)),
+            ..Picks::default()
+        }
+        .finish()
+    }
 }
 
 // Within either slot the first equally ranked sentence wins.
@@ -73,7 +96,14 @@ fn caution(line: &str) -> bool {
             "risk" | "riski" | "riskli" | "uyarı" | "dikkat" | "ancak"
         ) || matches!(
             word,
-            "başarısız" | "doğrulanmadı" | "denenmedi" | "denemedim"
+            "başarısız"
+                | "doğrulanmadı"
+                | "denenmedi"
+                | "denemedim"
+                | "geçmedi"
+                | "yapılamadı"
+                | "tamamlanmadı"
+                | "durduruldu"
         ) || matches!(
             word,
             "warning" | "caution" | "however" | "untested" | "unverified"
@@ -335,6 +365,39 @@ fn sentences(paragraph: &Paragraph) -> impl Iterator<Item = (&str, &str)> {
 }
 
 impl Picks {
+    pub(super) fn for_ranking(answer: &str) -> Option<Input> {
+        let mut picks = Self {
+            collect: Some(Vec::new()),
+            ..Self::default()
+        };
+        picks.answer(answer);
+        let lines = picks.collect?;
+        if lines.len() < 2 {
+            return None;
+        }
+        // An independently embedded image is omitted by the parser. Its
+        // presence must not disable ranking of the surrounding safe prose,
+        // but never infer a complete workflow from an incomplete projection.
+        let can_analyze = answer.len() <= super::VisualView::ANSWER_BYTES
+            && !answer.contains(['<', '`', '~', '|'])
+            && !private(answer)
+            && redact(answer) == answer;
+        let complete = can_analyze && !picks.omitted && !answer.contains("](");
+        // A failure in the very first sentence is the outcome even when
+        // the rest of the answer repeats a different, successful operation.
+        let preferred = picks
+            .main
+            .and_then(|(cue, line)| (cue == Cue::Key || caution(&line)).then_some(line));
+        let warning = picks.warning.map(|(_, line)| line);
+        Some(Input {
+            lines,
+            complete,
+            can_analyze,
+            preferred,
+            warning,
+        })
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.main.is_none() && self.warning.is_none()
     }
@@ -452,6 +515,7 @@ impl Picks {
 
     fn paragraph(&mut self, text: &Paragraph, mut cue: Cue) {
         for (mut line, original) in sentences(text) {
+            let intact = line == original;
             // A fully visible, explicitly labelled statement after a hidden
             // prefix is independent. A partly hidden label must never qualify.
             if line != original
@@ -508,10 +572,24 @@ impl Picks {
                 Cue::Warning | Cue::Caution => &mut self.warning,
                 _ => &mut self.main,
             };
-            if slot.as_ref().is_none_or(|(old, _)| *old < cue)
-                && let Some(sentence) = clean(line)
-            {
-                *slot = Some((cue, sentence));
+            let replace = slot.as_ref().is_none_or(|(old, _)| *old < cue);
+            if replace || self.collect.is_some() {
+                let sentence = clean(line);
+                if let Some(lines) = &mut self.collect {
+                    if intact
+                        && lines.len() < 16
+                        && !line.split_whitespace().any(reference)
+                        && let Some(text) = &sentence
+                        && readable(text)
+                    {
+                        lines.push(text.clone());
+                    } else {
+                        self.omitted = true;
+                    }
+                }
+                if replace && let Some(sentence) = sentence {
+                    *slot = Some((cue, sentence));
+                }
             }
             cue = Cue::Prose;
         }
@@ -575,6 +653,10 @@ impl Picks {
             // Never read code, file references, input values, tables or controls.
             _ => {}
         }
+    }
+
+    pub(super) fn warning(&self) -> Option<&str> {
+        self.warning.as_ref().map(|(_, line)| line.as_str())
     }
 
     pub(super) fn finish(self) -> String {

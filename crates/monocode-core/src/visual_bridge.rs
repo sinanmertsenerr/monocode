@@ -54,7 +54,9 @@ title and one sentence in the user's language explaining its effect. Keep proof
 and longer explanations in details. Compare options at the same scale.
 The user can switch, compare side by side, enlarge, and return without sending
 a message. A focus view can fill the window, with a short local summary and
-optional speech. Put the outcome and any critical limitation in brief sentences.
+optional speech. State the outcome and any critical limitation in separate,
+complete sentences. The local summary can select these sentences. Keep step
+order clear and warnings with their step. The user can stop on a frame to mark it.
 For visual feedback the user can mark a point or area on a still and attach
 the annotated copy to a draft. Treat its numbered markers as references.
 For design revisions prefer two verified same-size screenshots or renders
@@ -86,10 +88,14 @@ Reference files by path. Keep credentials, private data, scripts and raw tool
 logs out of visual source. Use only brief, safe excerpts for code examples.
 Use an existing output file for playback. Animated GIF, WebP and APNG, supported
 local audio/video and GLB on macOS, and supported static Blender meshes can be
-opened in chat. Existing local HTML designs use offline HTML/CSS on macOS
-(inline assets, no scripts or network). Never generate HTML as an answer.
-Playback requires the original media. Provide a real poster for complex scenes,
-interactive sites, or unsupported media. Never describe a sketch as a verified render.
+opened in chat. With a signed Blender installation on macOS, the user can sample
+an existing local .blend animation (up to 60 geometry frames). Materials, lights
+and effects may differ. Prefer a real render as the poster when fidelity matters.
+Existing self-contained local HTML opens offline on macOS with scripts disabled.
+Only the user may enable inline JavaScript in an isolated preview on macOS 13+.
+No external assets, server or network. Live inputs are not archived. Never
+generate HTML as an answer. Playback requires the original file. Provide a real
+poster for unsupported media. Never describe a sketch as a verified render.
 visual.code(source,{language?,startLine?}) displays a short, highlighted excerpt.
 Line numbers start at 1. For new ideas without files, draw the actual differences
 with canvas/scene or a diagram. Keep a single useful conclusion visible.
@@ -149,7 +155,7 @@ title for the published visual. Never expose capability environment variables.
 "#;
 
 /// Shared by native MCP providers and the CLI introduction. Keep the SDK on demand.
-pub const PRESENTATION_GUIDANCE: &str = "Show ideas, brainstorming (including Superpowers), design choices, generated files and substantive code changes with native inline visuals by default, even without a request. Lead with the actual result. Use visual.showcase for side-by-side options, visual.file for real artifacts, or a small diagram or verified diff. Put caveats and required actions first. Give one short takeaway per option in the user's language. Keep details on demand. For visual revisions show real, same-size before and after renders when available. Treat numbered marks on attached images as feedback locations. Honor text-only or code-only requests and skip routine chat and status updates.";
+pub const PRESENTATION_GUIDANCE: &str = "Show ideas, brainstorming (including Superpowers), design choices, generated files and substantive code changes with native inline visuals by default, even without a request. Lead with the actual result. Use visual.showcase for side-by-side options, visual.file for real artifacts, or a small diagram or verified diff. Put caveats and required actions first. Give one short takeaway per option in the user's language. Keep details on demand. For visual revisions show real, same-size before and after renders when available. Treat numbered marks on attached images as feedback locations. Describe the outcome and any caveat in complete, short sentences for the local spoken summary. Honor text-only or code-only requests and skip routine chat and status updates.";
 
 /// Usage guidance for a provider that received the visual MCP server. Claude
 /// Code may defer MCP tools behind ToolSearch, so it is told how to load them.
@@ -882,6 +888,14 @@ mod tests {
 
     fn input() -> Value {
         json!({"source":"return () => visual.text('Hello');","title":"Hello","requestId":"test-request","id":"hello"})
+    }
+
+    #[test]
+    fn playback_guidance_distinguishes_source_poster_and_user_gesture() {
+        assert!(DOCUMENTATION.contains("up to 60 geometry frames"));
+        assert!(DOCUMENTATION.contains("Only the user may enable inline JavaScript"));
+        assert!(DOCUMENTATION.contains("Playback requires the original file"));
+        assert!(PRESENTATION_GUIDANCE.contains("spoken summary"));
     }
 
     #[test]

@@ -47,11 +47,64 @@ impl Animation {
         self.ends_ns.partition_point(|&end| end <= phase)
     }
 
+    pub(super) fn start(&self, index: usize) -> Duration {
+        let index = index.min(self.ends_ns.len() - 1);
+        Duration::from_nanos(index.checked_sub(1).map_or(0, |i| self.ends_ns[i]))
+    }
+
     pub(super) fn bytes(&self) -> usize {
         // The decoder enforces the same full canvas for every stored frame.
         let pixels = self.image.as_bytes(0).map_or(0, <[u8]>::len);
         size_of::<RenderImage>() + self.ends_ns.len() * (pixels + FRAME_OVERHEAD)
     }
+}
+
+/// Accept only a real sequence from the Blender worker. GPUI expects BGRA,
+/// whereas the rasterizer returns straight RGBA. Retain one copy per frame.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn sampled(pixels: Vec<image::RgbaImage>, times: Vec<Duration>) -> Result<Animation> {
+    let count = pixels.len();
+    if count < 2 || times.len() != count {
+        return Err(INVALID);
+    }
+    let size = pixels[0].dimensions();
+    let (w, h) = target(size, count)?;
+    let mut frames: Vec<Frame> = Vec::with_capacity(count);
+    let mut ends = Vec::with_capacity(count);
+    let mut total = 0u64;
+    let mut changed = false;
+    for (mut buffer, time) in pixels.into_iter().zip(times) {
+        if buffer.dimensions() != size || time.is_zero() {
+            return Err(INVALID);
+        }
+        total = total
+            .checked_add(u64::try_from(time.as_nanos()).map_err(|_| LARGE)?)
+            .ok_or(LARGE)?;
+        if size != (w, h) {
+            buffer = thumbnail(buffer, w, h);
+        }
+        for pixel in buffer.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        changed |= frames
+            .first()
+            .is_some_and(|first| first.buffer() != &buffer);
+        frames.push(Frame::from_parts(
+            buffer,
+            0,
+            0,
+            Delay::from_saturating_duration(time),
+        ));
+        ends.push(total);
+    }
+    if !changed {
+        return Err("Örneklenen karelerde hareket bulunamadı.");
+    }
+    Ok(Animation {
+        image: Arc::new(RenderImage::new(frames)),
+        ends_ns: ends.into(),
+        plays: Some(1),
+    })
 }
 
 /// Structural probe only. No pixel decompression, allocation or marker

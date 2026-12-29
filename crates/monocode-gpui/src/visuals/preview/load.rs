@@ -65,13 +65,24 @@ pub(super) fn large_raster(path: &Path, image: &RenderImage) -> Option<PathBuf> 
     .then(|| path.to_owned())
 }
 
+pub(super) fn blender_source(path: &Path, bytes: u64) -> bool {
+    cfg!(target_os = "macos")
+        && (1..=MAX_IMAGE).contains(&bytes)
+        && format(&extension(path)) == Format::Blender
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn web_source(path: &Path, bytes: u64) -> bool {
+    (1..=MAX_TEXT).contains(&bytes) && format(&extension(path)) == Format::Web
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn play_label(path: &Path, bytes: u64) -> Option<&'static str> {
     if bytes == 0 {
         return None;
     }
     match format(&extension(path)) {
-        Format::Web if bytes <= MAX_TEXT => Some("Tasarımı aç"),
+        Format::Web if web_source(path, bytes) => Some("Tasarımı aç"),
         Format::Document if extension(path) == "glb" && bytes <= MAX_IMAGE => Some("3B döndür"),
         Format::Video => Some("Videoyu oynat"),
         Format::Audio => Some("Sesi oynat"),
@@ -216,7 +227,7 @@ pub(super) fn read(
                 if bytes > MAX_TEXT {
                     "Web önizlemesi için dosya 2 MB veya daha küçük olmalı."
                 } else if cfg!(target_os = "macos") {
-                    "Yerel HTML ve CSS · İnternet ve sayfa betikleri kapalı."
+                    "Tasarımı görmek için aç. Düğmeleri denemek için JavaScript’i seç."
                 } else {
                     "Web önizlemesi macOS’ta kullanılabilir."
                 }
@@ -560,7 +571,7 @@ pub(super) fn decode(data: &[u8]) -> Option<Arc<RenderImage>> {
     Some(pixels(img.into_rgba8()))
 }
 
-fn pixels(mut image: image::RgbaImage) -> Arc<RenderImage> {
+pub(super) fn pixels(mut image: image::RgbaImage) -> Arc<RenderImage> {
     for pixel in image.pixels_mut() {
         pixel.0.swap(0, 2)
     }

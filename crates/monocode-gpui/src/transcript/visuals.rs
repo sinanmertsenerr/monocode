@@ -17,6 +17,7 @@ pub(super) struct MediaRef {
 
 enum Source {
     Automatic(Arc<monocode_core::visual::Node>),
+    Narrative(Arc<monocode_core::visual::Node>),
     Program(Arc<VisualDocument>),
     Files(Vec<MediaRef>),
 }
@@ -24,7 +25,7 @@ enum Source {
 impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Automatic(a), Self::Automatic(b)) => {
+            (Self::Narrative(a), Self::Narrative(b)) | (Self::Automatic(a), Self::Automatic(b)) => {
                 Arc::ptr_eq(a, b)
                     || serde_json::to_vec(a.as_ref()).ok() == serde_json::to_vec(b.as_ref()).ok()
             }
@@ -134,6 +135,25 @@ pub(crate) fn story(
     end: usize,
     answer: &str,
 ) -> Option<monocode_core::visual::Node> {
+    let tools = story_tools(rows, turn, end, answer)?;
+    automatic::explain(answer, &tools.iter().collect::<Vec<_>>())
+}
+
+/// Narrative summaries never reference files and have no archive work. Keep
+/// the capture path free of semantic processing and share opt-out checks.
+pub(super) fn display_story(
+    rows: &[Row],
+    turn: usize,
+    end: usize,
+    answer: &str,
+) -> Option<(monocode_core::visual::Node, bool)> {
+    let tools = story_tools(rows, turn, end, answer)?;
+    automatic::explain(answer, &tools.iter().collect::<Vec<_>>())
+        .map(|node| (node, false))
+        .or_else(|| VisualView::narrative(answer).map(|node| (node, true)))
+}
+
+fn story_tools(rows: &[Row], turn: usize, end: usize, answer: &str) -> Option<Vec<ToolCall>> {
     if turn == 0
         || turn >= end
         || end > rows.len()
@@ -210,7 +230,7 @@ pub(crate) fn story(
     if answer.contains("](") && !file_views(answer).is_empty() {
         return None;
     }
-    automatic::explain(answer, &tools.iter().collect::<Vec<_>>())
+    Some(tools)
 }
 
 /// Standalone Markdown deliverables, including images supplied by a provider.
@@ -238,6 +258,11 @@ impl Source {
         use monocode_core::visual::{Node, ShowcaseItem};
         match self {
             Self::Program(document) => VisualView::new((**document).clone(), cx),
+            Self::Narrative(tree) => {
+                let mut view = VisualView::media((**tree).clone(), cx);
+                view.set_narrative();
+                view
+            }
             Self::Automatic(tree) => {
                 let mut view = VisualView::media((**tree).clone(), cx);
                 if let Node::Showcase { items, .. } = tree.as_ref() {
@@ -338,14 +363,39 @@ impl TranscriptView {
         .detach();
     }
 
-    pub(super) fn stop_narration(&self, cx: &mut Context<Self>) {
+    pub(super) fn suspend_visuals(&self, cx: &mut Context<Self>) {
         for visual in self.visuals.values() {
-            visual.view.update(cx, |view, cx| view.stop_narration(cx));
+            visual.view.update(cx, |view, cx| view.suspend(cx));
         }
     }
 
     pub(crate) fn contains_visual(&self, view: &gpui::Entity<VisualView>) -> bool {
         self.visuals.values().any(|cached| cached.view == *view)
+    }
+
+    /// Stops do not necessarily add an error row. Follow a steered turn
+    /// back to its root receipt, including after history has been reopened.
+    pub(super) fn can_explain(&self, turn: usize) -> bool {
+        let Some(rows) = self.source.get(turn..) else {
+            return false;
+        };
+        let end = rows.iter().position(Row::is_prompt);
+        if rows.is_empty()
+            || (self.streaming && end.is_none())
+            || rows[..end.unwrap_or(rows.len())]
+                .iter()
+                .any(|row| row.role == "error")
+        {
+            return false;
+        }
+        let Some(info) = self.turns.get(&turn) else {
+            return true;
+        };
+        let info = info
+            .joined_turn
+            .and_then(|root| self.turns.get(&root))
+            .unwrap_or(info);
+        !info.stopped && (info.started_at.is_none() || info.has_duration())
     }
 
     /// Only the immediate assistant answer may supply narration. Never read
@@ -354,7 +404,16 @@ impl TranscriptView {
         let Some(row) = self.source.get(start) else {
             return String::new();
         };
-        if !row.first || row.role != "assistant" {
+        if !row.first
+            || row.role != "assistant"
+            || self.reveals.get(&start).is_some_and(PacedText::behind)
+            || !self.can_explain(
+                self.source[..start]
+                    .iter()
+                    .rposition(Row::is_prompt)
+                    .map_or(0, |i| i + 1),
+            )
+        {
             return String::new();
         }
         let mut answer = String::new();
@@ -504,25 +563,14 @@ impl TranscriptView {
     }
 
     fn open_brief(&mut self, turn: usize, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        use monocode_core::visual::{Node, TextSize, ThemeColor};
-        if self.visual_session.is_none() || turn >= self.source.len() {
+        if self.visual_session.is_none() || !self.can_explain(turn) {
             return;
         }
         let (rows, _) = self.response_rows(turn);
         let answer = monocode_core::response::final_prose(&rows);
-        let summary = VisualView::readable_answer(&answer);
-        let text = if summary.is_empty() {
-            "Bu yanıt için güvenilir bir kısa özet çıkarılamadı.".to_owned()
-        } else {
-            summary.clone()
-        };
-        let tree = Arc::new(Node::Text {
-            text,
-            size: TextSize::Title,
-            color: ThemeColor::Ink,
-        });
+        let tree = Arc::new(VisualView::reading_preview(&answer));
         let view = self.visual_view((turn, usize::MAX), Source::Automatic(tree), cx);
-        view.update(cx, |v, _| v.set_reading(summary));
+        view.update(cx, |v, cx| v.set_reading(answer, cx));
         // The footer suppresses mouse-down to protect the selection. There
         // may be no focused element yet, so route from this transcript once
         // it is released and the shell can check ownership of the new view.
@@ -551,8 +599,14 @@ impl TranscriptView {
         key: (usize, usize),
         tree: Arc<monocode_core::visual::Node>,
         folds: bool,
+        narrative: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let source = if narrative {
+            Source::Narrative(tree)
+        } else {
+            Source::Automatic(tree)
+        };
         let expanded = self.expanded.contains(&key.0);
         let toggle = folds.then(|| {
             let label = if expanded {
@@ -595,7 +649,7 @@ impl TranscriptView {
             .w_full()
             .min_w_0()
             .py_2()
-            .child(self.inline_story(key, Source::Automatic(tree), cx))
+            .child(self.inline_story(key, source, cx))
             .children(toggle)
             .into_any_element()
     }
@@ -880,6 +934,66 @@ mod tests {
             view.replace_history(only_text, cx);
             assert_eq!(count(view), 0);
         });
+    }
+
+    #[gpui::test]
+    fn stopped_or_interrupted_text_never_becomes_a_completed_summary(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            let rows = vec![
+                row("user", "Sonuç ne?".into()),
+                row("assistant", "Yayın güvenli".into()),
+            ];
+            view.streaming(true, cx);
+            view.patch(0, rows, cx);
+            assert!(view.visual_answer(1).is_empty());
+            view.stop_streaming(cx);
+            assert!(view.visual_answer(1).is_empty());
+            assert!(!view.can_explain(1));
+            let receipt = view.turns.get_mut(&1).unwrap();
+            receipt.stopped = false;
+            receipt.started_at = Some(123);
+            receipt.duration_ms = 0;
+            receipt.duration_known = false;
+            assert!(!view.can_explain(1));
+            view.turns.get_mut(&1).unwrap().duration_known = true;
+            assert!(view.can_explain(1));
+            view.turns.get_mut(&1).unwrap().stopped = true;
+            view.source.extend([
+                row("user", "Devam et".into()),
+                row("assistant", "Yayın güvenli değil.".into()),
+            ]);
+            view.turns.entry(3).or_default().joined_turn = Some(1);
+            assert!(!view.can_explain(3));
+            view.turns.remove(&3);
+            assert!(view.can_explain(3));
+            view.source.push(row("error", "Stopped".into()));
+            assert!(!view.can_explain(3));
+        });
+    }
+
+    #[test]
+    fn narrative_comparisons_skip_opt_outs_without_touching_capture() {
+        let answer = "İlk seçenek yerel aramayı kullanır. İkinci seçenek uzak dizini tarar.";
+        let mut rows = vec![
+            row("user", "Arama nerede çalışacak?".into()),
+            row("assistant", answer.into()),
+        ];
+        assert!(story(&rows, 1, 2, answer).is_none());
+        assert!(matches!(
+            display_story(&rows, 1, 2, answer),
+            Some((
+                monocode_core::visual::Node::Showcase { compare: true, .. },
+                true
+            ))
+        ));
+        for opt_out in ["yalnızca metin", "görsel kullanma", "Code only", "/komut"] {
+            rows[0].text = opt_out.into();
+            assert!(display_story(&rows, 1, 2, answer).is_none(), "{opt_out}");
+        }
+        rows[0].text = "Arama".into();
+        rows.push(row("visual", "other".into()));
+        assert!(display_story(&rows, 1, rows.len(), answer).is_none());
     }
 
     #[test]

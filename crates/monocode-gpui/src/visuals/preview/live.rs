@@ -45,18 +45,20 @@ impl Status {
             6 => Self::Failed("Önizleme zaman aşımına uğradı."),
             8 => Self::Failed("GLB modeli okunamadı veya desteklenmiyor."),
             9 => Self::Failed("GLB dosyası 32 MB’ı aşıyor."),
+            11 => Self::Failed("Sayfa boş görünüyor. Tasarımın tüm içeriği tek dosyada olmalı."),
             _ => Self::Failed("Önizleme açılamadı."),
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Kind {
     Video = 0,
     Audio = 1,
     Html = 2,
     Glb = 3,
+    Interactive = 4,
 }
 
 pub(super) struct Live(Rc<Session>);
@@ -75,6 +77,26 @@ impl Live {
     /// Pass only the canonical Artifact.path returned by Scope::resolve.
     /// Construction is inert. The first visible paint consumes the play gesture.
     pub(super) fn new(path: &Path) -> Option<Self> {
+        Self::arm(path, false)
+    }
+
+    /// No file, including an HTML one, opts into scripting by its name alone.
+    pub(super) fn interactive(path: &Path) -> Option<Self> {
+        Self::arm(path, true)
+    }
+
+    pub(super) fn scripted(&self) -> bool {
+        matches!(self.0.kind, Kind::Interactive)
+    }
+
+    pub(super) fn expired(&self) -> bool {
+        self.scripted()
+            && !self.0.autoplay.get()
+            && self.0.host.borrow().is_none()
+            && !matches!(self.status(), Status::Failed(_))
+    }
+
+    fn arm(path: &Path, scripts: bool) -> Option<Self> {
         let name = path.to_str()?;
         if !path.is_absolute()
             || name.starts_with("//")
@@ -84,6 +106,8 @@ impl Live {
             return None;
         }
         let kind = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "html" | "htm" if scripts => Kind::Interactive,
+            _ if scripts => return None,
             "mov" | "mp4" | "m4v" | "mkv" | "webm" | "avi" | "mpg" | "mpeg" => Kind::Video,
             "wav" | "aiff" | "aif" | "aac" | "caf" | "mp3" | "m4a" | "flac" => Kind::Audio,
             "html" | "htm" => Kind::Html,
@@ -109,7 +133,7 @@ impl Live {
     /// A web document also needs a real WebKit snapshot before verification.
     pub(super) fn displayed(&self) -> bool {
         self.status() == Status::Ready
-            && (!matches!(self.0.kind, Kind::Html) || self.0.captured.get())
+            && (!matches!(self.0.kind, Kind::Html | Kind::Interactive) || self.0.captured.get())
             && self.0.host.borrow().as_ref().is_some_and(|host| {
                 !host.clip.isHidden()
                     && host.clip.window().is_some()
@@ -128,6 +152,9 @@ impl Live {
         let session = Rc::downgrade(&self.0);
         let message = match self.status() {
             Status::Loading => "Yükleniyor…",
+            Status::Ready if self.scripted() && !self.0.captured.get() => {
+                "İlk görünüm hazırlanıyor…"
+            }
             Status::Ready => "",
             Status::Failed(reason) => reason,
         };
@@ -294,8 +321,11 @@ fn frames(
 }
 
 impl Session {
-    fn archive(&self, bytes: Vec<u8>) {
-        if matches!(self.kind, Kind::Html)
+    fn archive(&self, kind: Kind, bytes: Vec<u8>) {
+        // The scripted surface must still be hidden when Swift seals its
+        // single initial PNG. Never accept a normal web capture in that mode.
+        if matches!(kind, Kind::Html | Kind::Interactive)
+            && kind == self.kind
             && self.status.get() == Status::Ready
             && !self.captured.replace(true)
         {
@@ -303,10 +333,20 @@ impl Session {
         }
     }
 
-    fn hide(&self) {
+    fn consume_permission(&self) -> bool {
+        !matches!(self.kind, Kind::Interactive) || self.autoplay.replace(false)
+    }
+
+    fn hide(&self) -> bool {
+        if matches!(self.kind, Kind::Interactive) {
+            // Hidden WebKit pages may still run timers. Destroy the surface;
+            // a fresh, explicit click is required when the row comes back.
+            return self.host.take().is_some();
+        }
         if let Some(host) = self.host.borrow().as_ref() {
             host.clip.setHidden(true);
         }
+        false
     }
 
     fn present(
@@ -329,7 +369,9 @@ impl Session {
             || visible.size.height <= px(0.)
             || covered(window, hitbox, visible)
         {
-            self.hide();
+            if self.hide() {
+                cx.notify_paint(view);
+            }
             return;
         }
         let Some((parent, mtm)) = parent(window) else {
@@ -343,10 +385,16 @@ impl Session {
             parent.bounds().size.height,
             parent.isFlipped(),
         ) else {
-            self.hide();
+            if self.hide() {
+                cx.notify_paint(view);
+            }
             return;
         };
         if self.host.borrow().is_none() {
+            if !self.consume_permission() {
+                cx.notify_paint(view);
+                return;
+            }
             let Some(host) = Hosted::new(self, rect, mtm, view, cx) else {
                 self.fail(view, cx);
                 return;
@@ -394,8 +442,9 @@ fn parent(window: &Window) -> Option<(&NSView, MainThreadMarker)> {
 }
 
 enum Event {
+    Expired,
     Status(Status),
-    Snapshot(Vec<u8>),
+    Snapshot(Kind, Vec<u8>),
 }
 
 struct Hosted {
@@ -416,12 +465,22 @@ impl Hosted {
         let (tx, rx) = async_channel::bounded(3);
         // Never reenter a GPUI borrow from KVO or a delegate callback.
         let changed = RcBlock::new(move |code: i32, bytes: *const u8, len: usize| {
-            let event = if code == 7 {
+            let event = if code == 10 {
+                Event::Expired
+            } else if matches!(code, 7 | 12) {
                 if bytes.is_null() || !(1..=8 * 1024 * 1024).contains(&len) {
                     return;
                 }
                 // ChatLive.swift lends Data's immutable buffer for this call only.
-                Event::Snapshot(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec())
+                let kind = if code == 12 {
+                    Kind::Interactive
+                } else {
+                    Kind::Html
+                };
+                Event::Snapshot(
+                    kind,
+                    unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec(),
+                )
             } else {
                 Event::Status(Status::received(code))
             };
@@ -433,7 +492,7 @@ impl Hosted {
                 session.path.as_ptr(),
                 session.kind as u8,
                 match session.kind {
-                    Kind::Html => !session.captured.get(),
+                    Kind::Html | Kind::Interactive => !session.captured.get(),
                     Kind::Glb => false,
                     Kind::Audio | Kind::Video => session.autoplay.replace(false),
                 },
@@ -452,8 +511,12 @@ impl Hosted {
             while let Ok(event) = rx.recv().await {
                 let Some(session) = weak.upgrade() else { break };
                 match event {
+                    Event::Expired => {
+                        session.host.take();
+                        session.status.set(Status::Loading);
+                    }
                     Event::Status(status) => session.status.set(status),
-                    Event::Snapshot(bytes) => session.archive(bytes),
+                    Event::Snapshot(kind, bytes) => session.archive(kind, bytes),
                 }
                 cx.update(|cx| cx.notify_paint(view));
             }
@@ -514,18 +577,54 @@ mod tests {
         let web = Live::new(Path::new("/project/design.html")).unwrap();
         assert_eq!(web.status(), Status::Loading);
         assert_eq!(web.snapshot(), None);
-        web.0.archive(vec![1]);
+        web.0.archive(Kind::Html, vec![1]);
         assert_eq!(web.snapshot(), None);
         web.0.status.set(Status::Ready);
-        web.0.archive(vec![1, 2, 3]);
+        web.0.archive(Kind::Html, vec![1, 2, 3]);
         assert_eq!(web.snapshot(), Some(vec![1, 2, 3]));
         assert_eq!(web.snapshot(), None);
-        web.0.archive(vec![4]);
+        web.0.archive(Kind::Html, vec![4]);
         assert_eq!(web.snapshot(), None);
         let video = Live::new(Path::new("/project/movie.mp4")).unwrap();
         video.0.status.set(Status::Ready);
-        video.0.archive(vec![1]);
+        video.0.archive(Kind::Html, vec![1]);
         assert_eq!(video.snapshot(), None);
+    }
+
+    #[test]
+    fn script_permission_is_local_explicit_and_expires_with_the_visible_surface() {
+        for name in ["/a/page.html", "/a/App.HTM"] {
+            let path = Path::new(name);
+            let original = Live::new(path).unwrap();
+            assert!(!original.scripted());
+            let interactive = Live::interactive(path).unwrap();
+            assert!(interactive.scripted());
+            assert_eq!(interactive.0.kind as u8, 4);
+            assert!(!interactive.displayed());
+            assert!(interactive.0.consume_permission());
+            assert!(!interactive.0.consume_permission());
+            interactive.0.status.set(Status::Ready);
+            interactive.0.archive(Kind::Html, vec![99]);
+            assert!(!interactive.0.captured.get());
+            interactive.0.archive(Kind::Interactive, vec![42]);
+            assert!(interactive.0.captured.get());
+            assert_eq!(interactive.snapshot(), Some(vec![42]));
+            interactive.0.archive(Kind::Interactive, vec![77]);
+            assert_eq!(interactive.snapshot(), None, "do not persist later input");
+            assert!(original.0.consume_permission());
+            assert!(original.0.consume_permission());
+        }
+        for name in [
+            "/a/page.html.js",
+            "/a/a.mp4",
+            "/a/a.glb",
+            "p.html",
+            "/a/../p.htm",
+            "//host/path.html",
+            "https://host/p.html",
+        ] {
+            assert!(Live::interactive(Path::new(name)).is_none(), "{name}");
+        }
     }
 
     fn rect(left: f32, top: f32, w: f32, h: f32) -> Bounds<Pixels> {

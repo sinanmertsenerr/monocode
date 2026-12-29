@@ -1,14 +1,14 @@
 use super::*;
 use std::fs;
 
-struct Example(std::path::PathBuf);
+pub(super) struct Example(pub(super) std::path::PathBuf);
 impl Drop for Example {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 impl Example {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root =
             std::env::temp_dir().join(format!("mono-visual-{}", monocode_core::mono::new_id()));
         fs::create_dir(&root).unwrap();
@@ -636,4 +636,53 @@ fn animated_file_only_plays_after_intent_and_stops_on_pause(cx: &mut gpui::TestA
         visual.run_until_parked();
         assert_eq!(playing(visual), expected);
     }
+    let next = visual.debug_bounds("preview-next-root").unwrap();
+    visual.simulate_click(next.center(), Default::default());
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, _| {
+            let slot = &view.previews["root"];
+            assert!(!slot.motion.loading());
+            assert_eq!(slot.motion.position(), Some((1, 2)));
+            let selection = slot.markable(view.tree.as_ref().unwrap()).unwrap();
+            assert_eq!(selection.frame, 1);
+            assert_eq!(
+                selection.image().unwrap().as_bytes(0),
+                selection.raster.as_bytes(1)
+            );
+            assert!(slot.still(view.tree.as_ref().unwrap()).is_none());
+        })
+        .unwrap();
+    assert!(!playing(visual));
+}
+
+#[test]
+fn sampled_motion_honours_real_timing_validates_motion_and_preserves_colours() {
+    use std::time::Duration;
+    let a = image::RgbaImage::from_pixel(2, 3, image::Rgba([12, 45, 90, 255]));
+    let b = image::RgbaImage::from_pixel(2, 3, image::Rgba([49, 81, 1, 255]));
+    let times = vec![Duration::from_millis(130), Duration::from_millis(75)];
+    let clip = animation::sampled(vec![a.clone(), b.clone()], times.clone()).unwrap();
+    assert_eq!(clip.frame(Duration::from_millis(129)), 0);
+    assert_eq!(clip.frame(Duration::from_millis(130)), 1);
+    assert!(clip.finished(Duration::from_millis(205)));
+    assert_eq!(clip.start(1), times[0]);
+    assert_eq!(&clip.image.as_bytes(1).unwrap()[..4], &[1, 81, 49, 255]);
+    assert!(animation::sampled(vec![a.clone(), a.clone()], times.clone()).is_err());
+    assert!(animation::sampled(vec![a.clone(), b.clone()], vec![]).is_err());
+    assert!(animation::sampled(vec![a.clone(), b.clone()], vec![Duration::ZERO; 2]).is_err());
+    assert!(animation::sampled(vec![a.clone(), b], vec![Duration::MAX; 2]).is_err());
+    assert!(animation::sampled(vec![a, image::RgbaImage::new(3, 2)], times).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn only_bounded_blender_sources_offer_sampling() {
+    use std::path::Path;
+    for name in ["scene.blend", "SCENE.BLEND1", "s.blend2"] {
+        assert!(load::blender_source(Path::new(name), 1));
+        assert!(!load::blender_source(Path::new(name), 0));
+        assert!(!load::blender_source(Path::new(name), 32 * 1024 * 1024 + 1));
+    }
+    assert!(!load::blender_source(Path::new("page.html"), 2));
 }

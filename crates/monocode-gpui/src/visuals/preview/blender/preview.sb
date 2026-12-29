@@ -1,0 +1,18 @@
+;; sandbox-exec parameters are paths, never interpolated into profile source.
+(version 1)
+(deny default (with no-log))
+(deny network* process-fork)
+(allow process-exec (literal (param "EXE")))
+(allow file-read* file-map-executable
+    (subpath (param "APP"))
+    (subpath "/System/Library")
+    (subpath "/usr/lib"))
+;; dyld reads the root itself. This grants no access to its descendants.
+(allow file-read* (literal "/") (literal "/dev/null")
+    (literal "/dev/urandom") (literal "/dev/random")
+    (subpath (param "WORK")))
+;; Blender checks CPU capabilities and NumPy calls uname().
+(allow sysctl-read (sysctl-name-prefix "hw.")
+    (sysctl-name "kern.ostype" "kern.osrelease" "kern.osversion" "kern.version" "kern.hostname"))
+;; Exactly one already-opened regular file. No creation, rename or deletion.
+(allow file-write-data (literal (param "OUTPUT")))

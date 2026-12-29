@@ -20,6 +20,7 @@ mod brief;
 mod canvas_export;
 mod charts;
 mod focus;
+mod intelligence;
 pub(crate) use focus::{CloseVisualFocus, FocusClosed, MarkFrame, OpenFocus};
 mod comparison;
 mod depth;
@@ -61,6 +62,7 @@ pub(crate) struct VisualView {
     summary: String,
     reading: bool,
     speech: brief::Speech,
+    analysis: brief::Analysis,
     scope: Option<monocode_core::visual::preview::Scope>,
     archive: Option<monocode_core::visual::preview::Archive>,
     choices: HashMap<String, showcase::State>,
@@ -327,6 +329,7 @@ impl VisualView {
             summary: String::new(),
             reading: false,
             speech: brief::Speech::default(),
+            analysis: brief::Analysis::default(),
             scope: None,
             archive: None,
             choices: HashMap::new(),

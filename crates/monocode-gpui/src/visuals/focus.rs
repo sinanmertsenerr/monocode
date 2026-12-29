@@ -43,13 +43,6 @@ impl VisualView {
         )
     }
 
-    pub(crate) fn set_reading(&mut self, summary: String) {
-        self.title = "Kısa özet".into();
-        self.inline = None;
-        self.reading = true;
-        self.summary = summary;
-    }
-
     pub(crate) fn inline_element(view: Entity<Self>, cx: &gpui::App) -> AnyElement {
         let visual = view.read(cx);
         if visual.focus.is_some() {
@@ -85,6 +78,9 @@ impl VisualView {
         let Some(stage) = self.focus.take() else {
             return;
         };
+        if self.reading {
+            self.analysis.pause();
+        }
         self.speech.stop();
         self.width.set(stage.width);
         if let Some(prev) = stage.restore
@@ -96,24 +92,40 @@ impl VisualView {
         self.changed(cx);
     }
 
-    pub(crate) fn stop_narration(&mut self, cx: &mut Context<Self>) {
-        if self.speech.playing() {
+    pub(crate) fn suspend(&mut self, cx: &mut Context<Self>) {
+        self.analysis.pause();
+        let mut changed = self.speech.playing();
+        if changed {
             self.speech.stop();
+        }
+        for (key, slot) in &mut self.previews {
+            if slot.suspend() {
+                self.checks.forget(key);
+                changed = true;
+            }
+        }
+        if changed {
             cx.notify();
         }
     }
 
-    fn displayed_frame(&self, key: &str) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    fn displayed_frame(&self, key: &str) -> Option<preview::Selection> {
+        if let Some(slot) = self.previews.get(key)
+            && !slot.model()
+        {
+            return slot.markable(node_at(self.tree.as_ref()?, key)?);
+        }
         if let Some(cell) = self.scene_cache.get(key)
             && let Some(cache) = cell.borrow().as_ref()
             && cache.revision == self.revision
             && let Some(image) = &cache.image
         {
-            return Some(image.clone());
+            return Some(preview::Selection {
+                raster: image.clone(),
+                frame: 0,
+            });
         }
-        self.previews
-            .get(key)?
-            .still(node_at(self.tree.as_ref()?, key)?)
+        None
     }
 
     /// Resolve theme colors on the UI thread. Rasterize the validated drawing
@@ -207,7 +219,8 @@ impl VisualView {
                     if drawing {
                         this.mark_canvas(key.clone(), alt.clone(), window, cx);
                     } else if this.focus.is_some()
-                        && let Some(frame) = this.displayed_frame(&key)
+                        && let Some(frame) =
+                            this.displayed_frame(&key).and_then(|frame| frame.image())
                     {
                         window.dispatch_action(
                             Box::new(MarkFrame {
@@ -249,15 +262,11 @@ impl VisualView {
             .clamp(220., 1040.)
     }
 
-    pub(crate) fn set_answer(&mut self, answer: String, cx: &mut Context<Self>) {
-        if answer != self.answer {
-            self.answer = answer;
-            self.refresh_summary();
-            cx.notify();
-        }
-    }
-
     pub(super) fn refresh_summary(&mut self) {
+        if let Some(summary) = &self.analysis.ranked {
+            self.summary = summary.clone();
+            return;
+        }
         let next = self
             .tree
             .as_ref()
@@ -496,19 +505,24 @@ impl VisualView {
                                     .text_color(color(&ThemeColor::Negative))
                                     .child(message)
                             }))
-                            .when(!self.reading && !self.summary.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .debug_selector(|| "visual-summary".into())
-                                        .max_w(px(920.))
-                                        .px(px(inset))
-                                        .pt_4()
-                                        .text_size(px(18.))
-                                        .line_height(px(26.))
-                                        .text_color(content(0.94))
-                                        .child(self.summary.clone()),
-                                )
-                            })
+                            .when(
+                                !self.reading
+                                    && !self.analysis.narrative
+                                    && !self.summary.is_empty(),
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "visual-summary".into())
+                                            .max_w(px(920.))
+                                            .px(px(inset))
+                                            .pt_4()
+                                            .text_size(px(18.))
+                                            .line_height(px(26.))
+                                            .text_color(content(0.94))
+                                            .child(self.summary.clone()),
+                                    )
+                                },
+                            )
                             .child(body),
                     ),
             )

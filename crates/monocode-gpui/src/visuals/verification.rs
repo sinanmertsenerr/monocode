@@ -186,6 +186,13 @@ impl VisualView {
                 content(0.86)
             })
             .child(label);
+        if self.checks.inspecting && self.analysis.ranked.is_some() {
+            line = line.child(if self.analysis.on_device {
+                "Özetin cümlelerini Apple Intelligence cihazda seçti."
+            } else {
+                "Özet, yanıttaki cümlelerden cihazda seçildi."
+            });
+        }
         if failed {
             line = line.child(self.action(
                 "visual-repaint".into(),
