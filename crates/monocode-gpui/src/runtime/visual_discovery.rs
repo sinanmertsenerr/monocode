@@ -1,8 +1,8 @@
 //! Introduce CLI visual discovery once to contexts without native MCP tools.
-use monocode_core::{provider::Kind, store::Store};
+use monocode_core::{provider::Kind, store::Store, visual_bridge::PRESENTATION_GUIDANCE};
 use std::path::Path;
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 pub(super) struct Discovery {
     key: String,
@@ -37,9 +37,9 @@ impl Discovery {
     }
 
     pub(super) fn prepend(&self, prompt: String) -> String {
+        let cli = super::shlex_quote(&self.executable);
         format!(
-            "Optional native visuals are available. For ideas and deliverables use visual.showcase with actual files, side-by-side choices and a short reason. API reference: {} visual docs.\n\n{prompt}",
-            super::shlex_quote(&self.executable),
+            "{PRESENTATION_GUIDANCE} For trends, comparisons, breakdowns and requested visuals use the same native tools. Read `{cli} visual docs` once, then run `{cli} visual check --input FILE` and `{cli} visual show --input FILE --title TITLE`. Include the returned embed on its own line. Never start a server, open a browser or write HTML for a visual.\n\n{prompt}",
         )
     }
 

@@ -333,7 +333,31 @@ impl Default for Camera {
 impl Node {
     pub fn validate(&self) -> Result<(), String> {
         let mut budget = Budget::default();
-        self.validate_with(0, &mut budget)
+        self.validate_with(0, &mut budget)?;
+        self.require_content()
+    }
+
+    // Empty spacers can be useful inside a layout. Reject a blank result
+    // before it is published, including inactive comparison choices.
+    fn require_content(&self) -> Result<(), String> {
+        let visible = match self {
+            Self::Column { children, .. }
+            | Self::Row { children, .. }
+            | Self::Grid { children, .. }
+            | Self::Card { children, .. } => {
+                children.iter().any(|child| child.require_content().is_ok())
+            }
+            Self::Text { text, .. } => !text.trim().is_empty(),
+            Self::Code { source, .. } => !source.trim().is_empty(),
+            Self::Canvas { shapes, .. } => !shapes.is_empty(),
+            Self::Scene { objects, .. } => !objects.is_empty(),
+            _ => true,
+        };
+        if visible {
+            Ok(())
+        } else {
+            Err("The visual has no visible content".into())
+        }
     }
 
     fn validate_with(&self, depth: usize, budget: &mut Budget) -> Result<(), String> {
@@ -396,6 +420,7 @@ impl Node {
                         return Err("Give each option a short title".into());
                     }
                     item.view.validate_with(depth + 1, budget)?;
+                    item.view.require_content()?;
                     if let Some(details) = &item.details {
                         details.validate_with(depth + 1, budget)?;
                     }

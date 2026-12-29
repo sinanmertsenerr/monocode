@@ -1,4 +1,5 @@
-//! Session visuals are a bounded native component tree, with no browser surface.
+//! Session visuals use bounded native trees. Only a host action can open an
+//! isolated local file preview. Visual scripts cannot access the live surface.
 use crate::theme::{accent_color, content};
 use gpui::{
     AnyElement, Bounds, Context, Div, EventEmitter, FontWeight, Hsla, IntoElement, MouseButton,
@@ -21,7 +22,9 @@ pub(crate) mod dither;
 mod preview;
 mod scene;
 mod showcase;
-pub(crate) use preview::media_extension;
+mod verification;
+pub(crate) use preview::{DecodePermit, capture_file, media_extension, stored_photo};
+pub(crate) use verification::Probe;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +50,7 @@ pub(crate) struct VisualChanged;
 pub(crate) struct VisualView {
     title: String,
     scope: Option<monocode_core::visual::preview::Scope>,
+    archive: Option<monocode_core::visual::preview::Archive>,
     choices: HashMap<String, showcase::State>,
     previews: HashMap<String, preview::Slot>,
     runtime: Option<VisualRuntime>,
@@ -60,6 +64,7 @@ pub(crate) struct VisualView {
     inputs: HashMap<String, InputSlot>,
     active: HashSet<String>,
     revision: u64,
+    checks: verification::Checks,
     scene_cache: HashMap<String, Rc<RefCell<Option<SceneCache>>>>,
     raster_count: usize,
     // Shared with transcript accounting without borrowing an entity during eviction.
@@ -237,6 +242,19 @@ impl VisualView {
     pub(crate) fn set_root(&mut self, root: Option<&str>, cx: &mut Context<Self>) {
         self.set_scope(root, std::sync::Arc::default(), cx)
     }
+    pub(crate) fn set_archive(
+        &mut self,
+        archive: Option<monocode_core::visual::preview::Archive>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.archive != archive {
+            self.archive = archive;
+            self.clear_previews(cx);
+            self.clear_scenes(cx);
+            self.changed(cx);
+        }
+    }
+
     pub(crate) fn set_scope(
         &mut self,
         root: Option<&str>,
@@ -276,6 +294,7 @@ impl VisualView {
         Self {
             title: String::new(),
             scope: None,
+            archive: None,
             choices: HashMap::new(),
             previews: HashMap::new(),
             runtime: None,
@@ -289,6 +308,7 @@ impl VisualView {
             inputs: HashMap::new(),
             active: HashSet::new(),
             revision: 0,
+            checks: verification::Checks::default(),
             scene_cache: HashMap::new(),
             raster_count: 0,
             media_bytes: Rc::default(),
@@ -333,6 +353,7 @@ impl VisualView {
         match runtime.dispatch(handler, value) {
             Ok(tree) => {
                 self.revision = self.revision.wrapping_add(1);
+                self.checks.clear();
                 // A render refreshes callback capabilities. A pointer drag and a
                 // focused input survive that render, so refresh their bindings too.
                 if let Some(drag) = self.slider_drag.as_mut() {
@@ -394,7 +415,19 @@ impl VisualView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.active.insert(key.clone());
-        match node {
+        let proof = match node {
+            Node::Column { .. }
+            | Node::Row { .. }
+            | Node::Grid { .. }
+            | Node::Card { .. }
+            | Node::Showcase { .. }
+            | Node::Scene { .. }
+            | Node::File { .. }
+            | Node::Code { .. } => None,
+            Node::Text { text, .. } if text.trim().is_empty() => None,
+            _ => Some(self.checks.probe(&key)),
+        };
+        let element = match node {
             Node::Showcase {
                 items,
                 selected,
@@ -1009,6 +1042,10 @@ impl VisualView {
                 stage,
                 cx,
             ),
+        };
+        match proof {
+            Some(probe) => probe.wrap(element),
+            None => element,
         }
     }
     fn scene(
@@ -1021,6 +1058,7 @@ impl VisualView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let height = stage.height(height);
+        let proof = self.checks.probe(&key);
         // Sibling models share only the user's orbit delta. Each keeps its
         // authored camera, projection, and texture, even when zoomed alone.
         let track = if matches!(stage, Stage::Standard) {
@@ -1069,6 +1107,7 @@ impl VisualView {
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, cx| {
+                                let before = window.painted_primitive_count();
                                 let scale=window.scale_factor();
                                 let palette=(content(1.),accent_color());
                                 let dimensions =
@@ -1093,6 +1132,8 @@ impl VisualView {
                                 }
                                 if let Some(img)=&cached.as_ref().unwrap().image
                                     && window.paint_image(bounds,bounds,Default::default(),img.clone(),0,false).is_ok(){
+                                    proof.record(bounds,!cached.as_ref().unwrap().projection.order.is_empty()
+                                        && window.painted_primitive_count()>before,window);
                                     return;
                                 }
                                 let projection = cached.as_ref().unwrap().projection.clone();
@@ -1132,6 +1173,7 @@ impl VisualView {
                                         }
                                     },
                                 );
+                                proof.record(bounds,window.painted_primitive_count()>before,window);
                             },
                         )
                         .size_full(),
@@ -1222,6 +1264,7 @@ impl Render for VisualView {
         };
         self.choices.retain(|key, _| self.active.contains(key));
         self.retain_previews(cx);
+        self.checks.retain(&self.active);
         self.inputs.retain(|key, _| self.active.contains(key));
         self.tracks.retain(|key, _| self.active.contains(key));
         self.orbits.retain(|key, _| self.active.contains(key));
@@ -1243,13 +1286,39 @@ impl Render for VisualView {
             None => Some(&self.title),
         };
         let header = heading.filter(|title| !title.is_empty()).map(|title| {
+            let inspect = self
+                .action(
+                    "visual-inspect".into(),
+                    "",
+                    |this, _, cx| {
+                        this.checks.inspecting = !this.checks.inspecting;
+                        this.changed(cx);
+                    },
+                    cx,
+                )
+                .aria_label("Görüntüleme durumunu göster")
+                .aria_expanded(self.checks.inspecting)
+                .flex_shrink_0()
+                .size(px(28.))
+                .px_0()
+                .child(crate::theme::icon("eye", 16.));
             div()
-                .min_w_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(if showcase { 22. } else { 18. }))
-                .line_height(px(if showcase { 29. } else { 25. }))
-                .child(title.clone())
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(if showcase { 22. } else { 18. }))
+                        .line_height(px(if showcase { 29. } else { 25. }))
+                        .child(title.clone()),
+                )
+                .child(inspect)
         });
+        let status = self.draw_status();
         div()
             .id("native-session-visual")
             .debug_selector(|| "native-session-visual".into())
@@ -1300,11 +1369,17 @@ impl Render for VisualView {
                 div()
                     .id("visual-content")
                     .debug_selector(|| "visual-content".into())
+                    .aria_label(match status {
+                        verification::Status::Pending => "Çizim bekleniyor",
+                        verification::Status::Drawn => "İçerik çizildi",
+                        verification::Status::Failed => "Önizleme sorunu",
+                    })
                     .w_full()
                     .min_w_0()
                     .flex_shrink_0()
                     .child(body),
             )
+            .children(self.inspection(cx))
             .children(
                 inline
                     .as_ref()

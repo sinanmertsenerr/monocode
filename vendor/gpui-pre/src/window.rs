@@ -1060,7 +1060,20 @@ pub(crate) struct DeferredDraw {
     paint_range: Range<PaintIndex>,
 }
 
+/// A receipt for one frame only. Replaced or hidden frames never acknowledge
+/// submission. This tracks renderer submission, not a display's scanout.
+#[derive(Clone, Default)]
+pub struct FrameSubmission(Rc<Cell<bool>>);
+
+impl FrameSubmission {
+    /// Whether this frame reached a visible platform window's draw call.
+    pub fn submitted(&self) -> bool {
+        self.0.get()
+    }
+}
+
 pub(crate) struct Frame {
+    submission: Option<FrameSubmission>,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -1117,6 +1130,7 @@ impl Frame {
 
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
+            submission: None,
             focus: None,
             window_active: false,
             element_states: FxHashMap::default(),
@@ -1151,6 +1165,7 @@ impl Frame {
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
+        self.submission = None;
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
@@ -3711,6 +3726,11 @@ impl Window {
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
         self.platform_window.draw(&self.rendered_frame.scene);
+        if let Some(receipt) = &self.rendered_frame.submission
+            && self.is_visible()
+        {
+            receipt.0.set(true);
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -3723,7 +3743,7 @@ impl Window {
     }
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
-    #[cfg(all(test, feature = "profiler"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn present_if_needed(&mut self) {
         if self.needs_present.get() {
             self.present();
@@ -4146,6 +4166,27 @@ impl Window {
                     paint_range: deferred_draw.paint_range.clone(),
                 }),
         );
+    }
+
+    /// Watch the frame currently being painted. A receipt is shared by all
+    /// observers of this frame, and allocated only if a caller requests it.
+    pub fn frame_submission(&mut self) -> FrameSubmission {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.submission.get_or_insert_default().clone()
+    }
+
+    /// Number of actual primitives accepted into this paint pass after clipping.
+    /// Layer boundaries and event handlers are excluded.
+    pub fn painted_primitive_count(&self) -> usize {
+        self.invalidator.debug_assert_paint();
+        let scene = &self.next_frame.scene;
+        scene.paths.len()
+            + scene.quads.len()
+            + scene.underlines.len()
+            + scene.monochrome_sprites.len()
+            + scene.subpixel_sprites.len()
+            + scene.polychrome_sprites.len()
+            + scene.surfaces.len()
     }
 
     pub(crate) fn paint_index(&self) -> PaintIndex {

@@ -204,6 +204,10 @@ impl VisualView {
                     title = title.child(zoom);
                 }
             }
+            // For a short idea, name the option before its explanation.
+            // For artifacts keep the work itself above the caption.
+            let text_first = matches!(item.view, Node::Text { .. })
+                || matches!(&item.view,Node::Card{children,..} if children.iter().all(|c|matches!(c,Node::Text{..})));
             let mut item_body = div()
                 .min_w_0()
                 .flex_basis(px(240.))
@@ -212,20 +216,24 @@ impl VisualView {
                 .flex_col()
                 .gap(px(10.))
                 .id(SharedString::from(id.clone()))
-                .debug_selector(move || id.clone())
-                .child(frame)
-                .child(div().min_w_0().flex().flex_col().gap_1().child(title).when(
-                    !item.summary.is_empty(),
-                    |d| {
-                        d.child(
-                            div()
-                                .text_size(px(16.))
-                                .line_height(px(23.))
-                                .text_color(content(0.9))
-                                .child(item.summary.clone()),
-                        )
-                    },
-                ));
+                .debug_selector(move || id.clone());
+            let caption = div().min_w_0().flex().flex_col().gap_1().child(title).when(
+                !item.summary.is_empty(),
+                |d| {
+                    d.child(
+                        div()
+                            .text_size(px(16.))
+                            .line_height(px(23.))
+                            .text_color(content(0.9))
+                            .child(item.summary.clone()),
+                    )
+                },
+            );
+            item_body = if text_first {
+                item_body.child(caption).child(frame)
+            } else {
+                item_body.child(frame).child(caption)
+            };
             if let Some(details) = &item.details {
                 let show = self
                     .choice_action(

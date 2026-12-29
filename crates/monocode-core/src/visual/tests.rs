@@ -1,6 +1,34 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn preflight_rejects_blank_results_and_hidden_empty_choices() {
+    for js in [
+        "return ()=>visual.column([visual.text(' ')]);",
+        "return ()=>visual.canvas([]);",
+        "return ()=>visual.showcase([{title:'OK',view:visual.text('x')},{title:'Empty',view:visual.card([])}]);",
+    ] {assert!(check(js).is_err());}
+    assert!(check("return ()=>visual.column([visual.text(' '),visual.text('ok')]);").is_ok());
+}
+
+#[test]
+fn publication_collects_hidden_and_interactive_files_without_duplicates() {
+    let source = r#"
+        const state=visual.state({tab:0});
+        return () => visual.showcase([
+          {title:'Dosya', view:visual.file('v'+state.tab+'.png'),
+           details:visual.file('örnek.blend',{poster:'kapak.png'})},
+          {title:'Seç', view:visual.tabs(['A','B','C'],state.tab,i=>{state.tab=i})}
+        ]);
+    "#;
+    let (_, files) = check_with_files(source).unwrap();
+    assert_eq!(
+        files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        ["v0.png", "örnek.blend", "v1.png", "v2.png"]
+    );
+    assert_eq!(files[1].poster.as_deref(), Some("kapak.png"));
+}
+
 fn runtime(source: &str) -> VisualRuntime {
     VisualRuntime::new(source).unwrap()
 }

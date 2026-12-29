@@ -12,6 +12,14 @@ pub(crate) enum Source {
     /// Bounded, already decoded poster (e.g. a PDF page or Blender thumbnail).
     Preview(Arc<RenderImage>),
     Path(PathBuf),
+    Stored {
+        path: PathBuf,
+        archive: monocode_core::visual::preview::Archive,
+    },
+    Original {
+        path: PathBuf,
+        fallback: Arc<RenderImage>,
+    },
     Embedded {
         data: Arc<str>,
         mime: SharedString,
@@ -118,6 +126,33 @@ impl ImageLightbox {
         let restore = window.focused(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        if let Source::Stored { path, archive } = &open.source {
+            let (path, archive) = (path.clone(), archive.clone());
+            let renderer = cx.svg_renderer();
+            let work = cx.background_executor().spawn(async move {
+                let _permit = crate::visuals::DecodePermit::acquire().await;
+                crate::visuals::stored_photo(&path, &archive, &renderer)
+            });
+            cx.spawn(async move |this, cx| {
+                let loaded = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.source = match loaded {
+                        Some((fallback, Some(path))) => Source::Original { path, fallback },
+                        Some((image, None)) => {
+                            this.image = Some(image.clone());
+                            Source::Preview(image)
+                        }
+                        None => {
+                            this.failed = true;
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         if let Source::Embedded { data, mime } = &open.source {
             let data = data.clone();
             let format = ImageFormat::from_mime_type(mime).unwrap_or(ImageFormat::Png);
@@ -147,11 +182,11 @@ impl ImageLightbox {
             if let Some(image) = this.image.take() {
                 cx.drop_image(image, None);
                 // An inline preview may still share this sprite.
-                if matches!(this.source, Source::Preview(_)) {
+                if matches!(this.source, Source::Preview(_) | Source::Original { .. }) {
                     cx.refresh_windows();
                 }
             }
-            if let Source::Path(path) = &this.source {
+            if let Source::Path(path) | Source::Original { path, .. } = &this.source {
                 cx.remove_asset::<ImgResourceLoader>(&path.clone().into());
             }
         })
@@ -248,12 +283,15 @@ impl Render for ImageLightbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.image.is_none()
             && !self.failed
-            && let Source::Path(path) = &self.source
+            && let Source::Path(path) | Source::Original { path, .. } = &self.source
             && let Some(result) = window.use_asset::<ImgResourceLoader>(&path.clone().into(), cx)
         {
             match result {
                 Ok(image) => self.image = Some(image),
-                Err(_) => self.failed = true,
+                Err(_) => match &self.source {
+                    Source::Original { fallback, .. } => self.image = Some(fallback.clone()),
+                    _ => self.failed = true,
+                },
             }
         }
         self.viewport = window.viewport_size();

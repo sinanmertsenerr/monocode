@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{AnyElement, ImageSource};
+use monocode_core::visual::preview::Archive;
 use std::path::PathBuf;
 
 #[derive(Clone)]
@@ -93,6 +94,7 @@ pub(crate) fn message(rows: &[Row], end: usize, text: &str) -> (Option<String>, 
 pub(crate) enum Origin {
     Embedded(Arc<str>),
     Path(PathBuf),
+    Stored(PathBuf, Archive),
 }
 
 impl Origin {
@@ -110,6 +112,7 @@ impl Origin {
                     || (monocode_core::remote::attachments::is_attachment_source(b) && a == b)
             }
             (Self::Path(a), Self::Path(b)) => a == b,
+            (Self::Stored(a, x), Self::Stored(b, y)) => a == b && x == y,
             _ => false,
         }
     }
@@ -118,6 +121,7 @@ impl Origin {
         match self {
             Self::Embedded(data) => monocode_core::composer::decode_image_data(data),
             Self::Path(path) => std::fs::read(path).map_err(|error| error.to_string()),
+            Self::Stored(..) => Err("Sohbet görseli okunamadı.".into()),
         }
     }
 }
@@ -136,6 +140,8 @@ pub(crate) struct Photo {
     bytes: usize,
     mime: SharedString,
     source: Option<ImageSource>,
+    failed: bool,
+    proof: crate::visuals::Probe,
     /// Shown whole at its own shape, like a photo in a messaging app, rather
     /// than cropped into a square chip.
     whole: bool,
@@ -163,7 +169,34 @@ impl Photo {
             _ => gpui::ImageFormat::Png,
         };
         let read = origin.clone();
+        let renderer = cx.svg_renderer();
         let work = cx.background_executor().spawn(async move {
+            let _permit = crate::visuals::DecodePermit::acquire().await;
+            if let Origin::Stored(path, archive) = &read
+                && let Some((image, _)) = crate::visuals::stored_photo(path, archive, &renderer)
+            {
+                let size = image.size(0);
+                let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+                if let Some(raw) = image.as_bytes(0)
+                    && let Some(buffer) =
+                        image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, raw)
+                {
+                    let side = if whole { PHOTO_PIXELS } else { THUMBNAIL_SIDE };
+                    if w.max(h) <= side {
+                        return Ok(Ok(((w, h), image)));
+                    }
+                    let scale = side as f32 / w.max(h) as f32;
+                    let small = image::imageops::thumbnail(
+                        &buffer,
+                        ((w as f32 * scale) as u32).max(1),
+                        ((h as f32 * scale) as u32).max(1),
+                    );
+                    return Ok(Ok((
+                        small.dimensions(),
+                        Arc::new(gpui::RenderImage::new(vec![image::Frame::new(small)])),
+                    )));
+                }
+            }
             let bytes = read.read()?;
             let decoded = if whole {
                 monocode_core::composer::fit_bgra(&bytes, PHOTO_PIXELS)
@@ -187,6 +220,7 @@ impl Photo {
             };
             let _ = this.update(cx, |this, cx| {
                 this.shape = shape;
+                this.failed = source.is_none();
                 this.source = source;
                 cx.notify();
             });
@@ -204,11 +238,13 @@ impl Photo {
                     monocode_core::remote::attachments::attachment_source_size(data)
                         .unwrap_or(data.len())
                 }
-                Origin::Path(_) => 0,
+                Origin::Path(_) | Origin::Stored(_, _) => 0,
             },
             origin,
             mime,
             source: None,
+            failed: false,
+            proof: Default::default(),
             whole,
             shape: None,
         }
@@ -242,15 +278,35 @@ impl Render for Photo {
                 .flex_shrink_0()
                 .rounded(px(16.))
                 .overflow_hidden();
+            if self.failed || self.proof.failed() {
+                return frame
+                    .bg(content(0.06))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(content(0.86))
+                    .text_size(px(14.))
+                    .child("Görsel açılamadı.")
+                    .into_any_element();
+            }
             return match &self.source {
-                Some(source) => frame
-                    .child(
-                        gpui::img(source.clone())
-                            .size_full()
-                            .rounded(px(16.))
-                            .object_fit(gpui::ObjectFit::Contain),
-                    )
-                    .into_any_element(),
+                Some(source) => {
+                    let element = frame
+                        .child(
+                            gpui::img(source.clone())
+                                .size_full()
+                                .rounded(px(16.))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        )
+                        .into_any_element();
+                    // Encoded fallbacks load asynchronously inside gpui::img.
+                    // Empty placeholders are not a failed decoded frame.
+                    if matches!(source, ImageSource::Render(_)) {
+                        self.proof.wrap(element)
+                    } else {
+                        element
+                    }
+                }
                 // Until it decodes, a quiet square holds the photo's place.
                 None => frame.bg(content(0.06)).into_any_element(),
             };
@@ -277,6 +333,7 @@ impl TranscriptView {
         &mut self,
         files: &[Attachment],
         key: &str,
+        sent_at: Option<u64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -285,7 +342,7 @@ impl TranscriptView {
             .gap_1p5()
             .children(files.iter().enumerate().map(|(ix, file)| {
                 if file.image {
-                    self.image_tile(file, key, ix, false, cx)
+                    self.image_tile(file, key, ix, false, sent_at, cx)
                         .size(px(36.))
                         .into_any_element()
                 } else {
@@ -359,6 +416,7 @@ impl TranscriptView {
         &mut self,
         files: &[Attachment],
         key: &str,
+        sent_at: Option<u64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -368,7 +426,7 @@ impl TranscriptView {
             .justify_end()
             .gap_1p5()
             .children(files.iter().enumerate().map(|(ix, file)| {
-                self.image_tile(file, &format!("photo-{key}"), ix, true, cx)
+                self.image_tile(file, &format!("photo-{key}"), ix, true, sent_at, cx)
                     .rounded(px(16.))
                     .into_any_element()
             }))
@@ -383,9 +441,20 @@ impl TranscriptView {
         key: &str,
         ix: usize,
         whole: bool,
+        sent_at: Option<u64>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let photo = if let Some(origin) = Origin::of(file) {
+        let archive = sent_at
+            .zip(self.visual_archive.as_ref())
+            .filter(|_| {
+                file.local_path()
+                    .is_some_and(|p| monocode_core::composer::image_mime(p).is_some())
+            })
+            .map(|(at, dir)| dir.photo(at));
+        let photo = if let Some(mut origin) = Origin::of(file) {
+            if let (Origin::Path(path), Some(archive)) = (&origin, &archive) {
+                origin = Origin::Stored(path.clone(), archive.clone());
+            }
             let key = format!("{key}-{ix}");
             let cached = self
                 .attachment_images
@@ -434,7 +503,12 @@ impl TranscriptView {
                 data: data.clone(),
                 mime: file.mime.clone(),
             })
-            .or_else(|| file.path.clone().map(crate::image_lightbox::Source::Path));
+            .or_else(|| {
+                file.path.clone().map(|path| match archive {
+                    Some(archive) => crate::image_lightbox::Source::Stored { path, archive },
+                    None => crate::image_lightbox::Source::Path(path),
+                })
+            });
         let alt = file.name.clone();
         div()
             .id(SharedString::from(format!("attachment-{key}-{ix}")))

@@ -249,6 +249,7 @@ impl TranscriptView {
         let mut source = page.rows;
         source.append(&mut self.source);
         self.source = source;
+        self.index_placements(0);
         for (turn, info) in page.turns {
             self.turns.entry(turn).or_insert(info);
         }
@@ -459,6 +460,8 @@ impl TranscriptView {
             following: self.list.is_following_tail(),
         });
         self.source = Vec::new();
+        self.placed.clear();
+        self.published.clear();
         self.source_bytes = 0;
         self.live_row_stats.clear();
         self.live_running_tools = 0;
@@ -514,6 +517,8 @@ impl TranscriptView {
         self.drop_older_history();
         // Reopening also handles a source that became empty in another window.
         self.source = Vec::new();
+        self.placed.clear();
+        self.published.clear();
         self.source_bytes = 0;
         self.live_row_stats.clear();
         self.live_running_tools = 0;

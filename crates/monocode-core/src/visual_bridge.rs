@@ -24,7 +24,7 @@ const ENV_EXECUTABLE: &str = "MONOCODE_VISUAL_EXECUTABLE";
 
 /// Loaded through visual_docs or the CLI only when authoring a visual. Keep the
 /// SDK out of ordinary prompts, server instructions and tool descriptions; only
-/// the short USAGE trigger is part of the system prompt.
+/// the short presentation guidance is part of the system prompt.
 const DOCUMENTATION: &str = r#"Native session visuals
 Use visual_check to validate a visual, then visual_show to publish it into this
 conversation. They accept {source}; visual_show also accepts {title?,id?}.
@@ -44,11 +44,14 @@ directly after the sentence it supports, so text and visuals alternate. The
 title becomes the caption; do not restate what the visual already shows.
 Visuals you never place appear above your reply. Choose short, readable ids.
 
-Show the result first. For a design, explanation, generated output or choice
-(including a brainstorming session), use a showcase. Prefer the actual artifact
-or a faithful render. Give a short title and one sentence in the user's language:
-what changed, why it matters, and any essential caveat. Put evidence, source or
-a longer walkthrough in details. Keep alternatives comparable at the same scale.
+Use a showcase by default for ideas, Superpowers brainstorming, design decisions,
+generated outputs and substantive code changes. Show the actual artifact first.
+For ideas without files, diagram the real differences. For code, show the changed
+behavior, a small verified diff or the relevant file and line. Never invent a
+preview, benchmark or test result. Keep proposals distinct from completed work.
+Lead with any blocker, caveat or action the user needs. Give each option a short
+title and one sentence in the user's language explaining its effect. Keep proof
+and longer explanations in details. Compare options at the same scale.
 The user can switch, compare side by side, enlarge, and return without sending
 a message. Ask for their choice in prose only when a decision is needed.
 
@@ -67,9 +70,19 @@ Use compare:false to lead with just the selected option. Avoid repeated titles, 
 visual.file(path,{poster?,line?}) references a real local project file. Use paths
 relative to the session folder, without .. or URLs. A poster is an optional real
 image of the output, e.g. a verified screenshot for code or a Blender render.
-Files are resolved on display, never read by JavaScript. Check existence yourself.
-No code or Blender scripts run. A stored thumbnail or file information can appear
-when a live view is unavailable. Never describe a sketch as a verified render.
+Files are resolved only by the native host. Check existence before publishing.
+The chat saves bounded stills, excerpts and supported static geometry. An archive
+is a view, not a backup of the whole file. A publication receipt confirms saving.
+Only a visible frame submitted to the native window confirms drawing. If the
+receipt reports an unavailable file, correct the path or provide a real poster.
+Reference files by path. Keep credentials, private data, scripts and raw tool
+logs out of visual source. Use only brief, safe excerpts for code examples.
+Use an existing output file for playback. Animated GIF, WebP and APNG, supported
+local audio/video and GLB on macOS, and supported static Blender meshes can be
+opened in chat. Existing local HTML designs use offline HTML/CSS on macOS
+(inline assets, no scripts or network). Never generate HTML as an answer.
+Playback requires the original media. Provide a real poster for complex scenes,
+interactive sites, or unsupported media. Never describe a sketch as a verified render.
 visual.code(source,{language?,startLine?}) displays a short, highlighted excerpt.
 Line numbers start at 1. For new ideas without files, draw the actual differences
 with canvas/scene or a diagram. Keep a single useful conclusion visible.
@@ -123,19 +136,19 @@ it does not capture a screenshot. Fix errors before publishing. Set a concise
 title for the published visual. Never expose capability environment variables.
 "#;
 
-/// The system-prompt rule for when to reach for a visual. Only the trigger
-/// lives here; the SDK stays behind visual_docs.
-const USAGE: &str = "### Native visuals\n\nAnswer data with a trend, comparison or breakdown with an inline visual, and show any chart, diagram or visualizer the user asks for the same way: read `visual_docs` once, then `visual_check` and `visual_show`. Never start a server, open a browser or write an HTML file to show it. For ideas, brainstorming, visible work, generated files and design decisions, lead with the actual result using visual.showcase and visual.file, put options side by side, and give one short reason in the user's language. Keep details available on demand. Ordinary code-only status updates can stay brief.";
+/// Shared by native MCP providers and the CLI introduction. Keep the SDK on demand.
+pub const PRESENTATION_GUIDANCE: &str = "Show ideas, brainstorming (including Superpowers), design choices, generated files and substantive code changes with native inline visuals by default, even without a request. Lead with the actual result. Use visual.showcase for side-by-side options, visual.file for real artifacts, or a small diagram or verified diff. Put caveats and required actions first. Give one short takeaway per option in the user's language. Keep details on demand. Honor text-only or code-only requests and skip routine chat and status updates.";
 
 /// Usage guidance for a provider that received the visual MCP server. Claude
 /// Code may defer MCP tools behind ToolSearch, so it is told how to load them.
 pub fn instructions(environment: &HashMap<String, String>, deferred: bool) -> Option<String> {
     configured(environment).then(|| {
-        if deferred {
-            format!("{USAGE} The monocode_visual tools may be deferred: load them with ToolSearch before you call them.")
+        let loading = if deferred {
+            " The monocode_visual tools may be deferred. Load them with ToolSearch before you call them."
         } else {
-            USAGE.to_owned()
-        }
+            ""
+        };
+        format!("### Native visuals\n\n{PRESENTATION_GUIDANCE} Also visualize trends, comparisons, breakdowns and requested charts, diagrams or visualizers. Read `visual_docs` once, then run `visual_check` and `visual_show`. Never start a server, open a browser or write an HTML file to show a visual.{loading}")
     })
 }
 
@@ -169,6 +182,7 @@ struct Wire {
 
 pub struct Publication {
     pub document: VisualDocument,
+    pub files: Vec<visual::FileView>,
     pub reply: mpsc::Sender<Result<Value, String>>,
     generation: u64,
 }
@@ -326,7 +340,7 @@ impl Server {
     }
 }
 
-fn valid_document(document: &VisualDocument) -> Result<(), String> {
+fn valid_document(document: &VisualDocument) -> Result<Vec<visual::FileView>, String> {
     if document.source.len() > MAX_SOURCE_BYTES {
         return Err("Visual source exceeds 64 KiB".into());
     }
@@ -345,8 +359,7 @@ fn valid_document(document: &VisualDocument) -> Result<(), String> {
         return Err("Visual title exceeds 160 characters".into());
     }
     document.validate()?;
-    visual::check(&document.source)?;
-    Ok(())
+    visual::check_with_files(&document.source).map(|(_, files)| files)
 }
 
 fn active_generation(hub: &Hub, session: i64) -> Option<u64> {
@@ -423,7 +436,7 @@ fn serve(mut stream: TcpStream, hub: &Hub) -> Result<(), String> {
             }
         }
         let generation = generation.ok_or("Visual publication requires an active session turn")?;
-        valid_document(&wire.document)?;
+        let files = valid_document(&wire.document)?;
         let (reply, result) = mpsc::channel();
         {
             let mut sessions = hub
@@ -463,6 +476,7 @@ fn serve(mut stream: TcpStream, hub: &Hub) -> Result<(), String> {
                 .send
                 .try_send(Publication {
                     document: wire.document,
+                    files,
                     reply,
                     generation,
                 })
@@ -779,9 +793,9 @@ pub fn tool_definitions() -> Vec<Value> {
     show_properties["id"] = json!({"type":"string","maxLength":96,"description":"Optional document identifier. A new request appends a new visual; reuse requestId to retry a publication."});
     show_properties["requestId"] = json!({"type":"string","maxLength":128,"description":"Reuse when retrying an uncertain publication"});
     vec![
-        json!({"name":"visual_docs","description":"Read the native visual SDK reference, examples and styling rules before building an inline chart, diagram or visualizer. Does not publish.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
+        json!({"name":"visual_docs","description":"Read the native visual SDK before showing ideas, code changes, files, charts or diagrams inline. Includes examples and styling rules. Does not publish.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
         json!({"name":"visual_check","description":"Validate a native visual program and representative controls without publishing. Returns its component tree. Read visual_docs for the SDK reference.","inputSchema":{"type":"object","properties":properties,"required":["source"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
-        json!({"name":"visual_show","description":"Publish an interactive native visual (file preview, comparison, chart, diagram or 3D scene) inline in this conversation. Use it for data with a trend, comparison or breakdown, and whenever the user asks for a visual. Returns an embed line: put it on its own line in your final reply where the visual belongs, between the sentences it supports. Read visual_docs first; validate with visual_check.","inputSchema":{"type":"object","properties":show_properties,"required":["source"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}),
+        json!({"name":"visual_show","description":format!("{PRESENTATION_GUIDANCE} Publish native visuals for trends, comparisons, breakdowns and requested visuals too. Read visual_docs first, validate with visual_check and put the returned embed on its own line in your reply."),"inputSchema":{"type":"object","properties":show_properties,"required":["source"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}),
     ]
 }
 

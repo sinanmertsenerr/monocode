@@ -17,6 +17,7 @@ mod handoff;
 mod handoff_tests;
 mod persistence;
 pub(crate) mod remote;
+mod visual_capture;
 mod visual_discovery;
 #[cfg(all(test, unix))]
 mod visual_tests;
@@ -260,6 +261,7 @@ fn run_turn_using(
     let mut turn_receipt: Option<(usize, monocode_core::agent::TurnInfo)> = None;
     let mut mono_fingerprint = None;
     let mut visual_introduction = None;
+    let mut capture = None;
     let mut prepared_handoff = None;
     let mut handoff_accepted = false;
     // SessionReview's recorded turn: its project and id, once the baseline is taken.
@@ -818,6 +820,12 @@ fn run_turn_using(
             model: settings.model.clone(),
             settings,
         };
+        capture = visual_bridge
+            .as_ref()
+            .and_then(|_| visual_capture::Capture::new(&store, summary.id, &request));
+        if let Some(capture) = &mut capture {
+            capture.advance(&transcript.rows[turn_start..]);
+        }
         let mut tool_rows = std::collections::HashMap::new();
         // The running-work list attributes the provider and its tools to this session.
         let result = monocode_core::process::owned_by(summary.id, || {
@@ -826,6 +834,9 @@ fn run_turn_using(
                 // provider drains its interrupt acknowledgement.
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Stopped".into());
+                }
+                if let Some(capture) = &mut capture {
+                    capture.retry();
                 }
                 let publications = visual_bridge
                     .as_ref()
@@ -907,6 +918,9 @@ fn run_turn_using(
                                 &message.id,
                                 std::time::Instant::now(),
                             )?;
+                            if let Some(capture) = &mut capture {
+                                capture.advance(&transcript.rows[turn_start..]);
+                            }
                             if let Some((root_turn, root)) = &turn_receipt {
                                 // A steer keeps its send time and model identity,
                                 // while timing/metrics belong to the original run.
@@ -1108,15 +1122,27 @@ fn run_turn_using(
                             boundary = true;
                         }
                     }
+                    // Only accepted steers reach here. Empty deltas and edits
+                    // to an existing tool row never reopen a completed message.
+                    if let Some(capture) = &mut capture {
+                        capture.advance(&transcript.rows[turn_start..]);
+                    }
                 }
+                let mut published_at = Vec::with_capacity(publications.len());
                 for publication in &publications {
                     let document =
                         serde_json::to_string(&publication.document).map_err(|e| e.to_string())?;
                     let at = transcript.begin("visual");
+                    published_at.push(transcript.rows[at].sent_at);
                     transcript.append(&document);
                     start = start.min(at);
                     pending.changed(at);
                     boundary = true;
+                }
+                if !publications.is_empty()
+                    && let Some(capture) = &mut capture
+                {
+                    capture.advance(&transcript.rows[turn_start..]);
                 }
                 let now = std::time::Instant::now();
                 let publication_result = (|| {
@@ -1168,10 +1194,20 @@ fn run_turn_using(
                 })();
                 // A tool succeeds only after both durable storage and the live
                 // transcript update have accepted the visual.
-                for publication in publications {
-                    let result = publication_result.as_ref().map(|_| {
-                        serde_json::json!({"id":publication.document.id,"title":publication.document.title,"saved":true})
-                    }).map_err(Clone::clone);
+                let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+                for (publication, at) in publications.into_iter().zip(published_at) {
+                    let result = publication_result
+                        .as_ref()
+                        .map(|_| {
+                            visual_capture::receipt(
+                                capture.as_mut(),
+                                &publication.document,
+                                at,
+                                publication.files,
+                                deadline.saturating_duration_since(std::time::Instant::now()),
+                            )
+                        })
+                        .map_err(Clone::clone);
                     let _ = publication.reply.send(result);
                 }
                 publication_result
@@ -1264,6 +1300,7 @@ fn run_turn_using(
             store.finish_turn(&session, cwd, id)
         });
     }
+    let mut settled = false;
     let (start, rows, mut status) = if !history_loaded {
         // A rejected preflight has no row baseline. Writing an error at row 0
         // would replace a real conversation's first saved message.
@@ -1307,11 +1344,20 @@ fn run_turn_using(
                 &context,
                 std::time::Instant::now(),
             )
-            .map(|_| "Ready".into())
+            .map(|_| {
+                settled = !cancelled;
+                "Ready".into()
+            })
             .unwrap_or_else(|error| format!("Saving failed: {error}"));
         (final_start, transcript.rows[final_start..].to_vec(), status)
     };
     let worker_output_rate = turn_speed.finish(std::time::Instant::now());
+    if let Some(capture) = capture {
+        let skipped = capture.finish(&transcript.rows[turn_start..], settled);
+        if skipped > 0 {
+            status = format!("{status} · {skipped} önizleme kuyruğa alınamadı.");
+        }
+    }
     // Settle provenance in storage before notifying the view, including when
     // its window has closed or the provider was cancelled.
     if let Some((turn, mut info)) = turn_receipt {

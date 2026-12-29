@@ -177,17 +177,70 @@ fn validate_event(node: &Node, id: &str, value: &serde_json::Value) -> Option<Re
 /// Validate the initial view and a bounded sample of its interactive controls.
 /// Each event runs in a fresh VM so checking never changes the published state.
 pub fn check(source: &str) -> Result<Node, String> {
+    check_with_files(source).map(|(tree, _)| tree)
+}
+
+/// A native-only snapshot request. Neither the path resolution result nor
+/// the snapshot bytes are observable by a visual program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileView {
+    pub path: String,
+    pub poster: Option<String>,
+    pub line: usize,
+}
+
+impl Node {
+    pub fn collect_files(&self, out: &mut Vec<FileView>) {
+        if out.len() >= 16 {
+            return;
+        }
+        match self {
+            Node::File { path, poster, line } => {
+                let file = FileView {
+                    path: path.clone(),
+                    poster: poster.clone(),
+                    line: *line,
+                };
+                if !out.contains(&file) {
+                    out.push(file);
+                }
+            }
+            Node::Showcase { items, .. } => {
+                for item in items {
+                    item.view.collect_files(out);
+                    if let Some(details) = &item.details {
+                        details.collect_files(out);
+                    }
+                }
+            }
+            Node::Column { children, .. }
+            | Node::Row { children, .. }
+            | Node::Grid { children, .. }
+            | Node::Card { children, .. } => {
+                for child in children {
+                    child.collect_files(out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn check_with_files(source: &str) -> Result<(Node, Vec<FileView>), String> {
     let initial = VisualRuntime::new(source)?.render()?;
+    let mut files = Vec::new();
+    initial.collect_files(&mut files);
     let mut probes = Vec::new();
     collect_probes(&initial, &mut probes);
     for (handler, value) in probes.into_iter().take(8) {
         let mut probe = VisualRuntime::new(source)?;
         probe.render()?;
-        probe
+        let tree = probe
             .dispatch(&handler, value)
             .map_err(|e| format!("Visual control check failed ({handler}): {e}"))?;
+        tree.collect_files(&mut files);
     }
-    Ok(initial)
+    Ok((initial, files))
 }
 
 fn collect_probes(node: &Node, probes: &mut Vec<(String, serde_json::Value)>) {
@@ -230,7 +283,11 @@ fn collect_probes(node: &Node, probes: &mut Vec<(String, serde_json::Value)>) {
             labels,
             selected,
             ..
-        } => probes.push((handler.clone(), json!((selected + 1) % labels.len()))),
+        } => {
+            for step in 1..labels.len().min(9) {
+                probes.push((handler.clone(), json!((selected + step) % labels.len())));
+            }
+        }
         Node::Slider {
             handler, min, max, ..
         } => {

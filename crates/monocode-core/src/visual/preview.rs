@@ -6,7 +6,11 @@ use std::{
     sync::Arc,
 };
 
+mod archive;
 mod blend;
+mod blend_mesh;
+pub use archive::Archive;
+pub use blend_mesh::blend_mesh;
 mod mesh;
 pub use blend::blend_thumbnail;
 pub use mesh::mesh;
@@ -23,6 +27,7 @@ pub struct Scope {
     project: PathBuf,
     generated: Option<PathBuf>,
     attached: Arc<[PathBuf]>,
+    photo_only: bool,
 }
 
 impl Scope {
@@ -35,6 +40,18 @@ impl Scope {
                 .filter(|p| p.is_absolute())
                 .map(|p| p.join("generated_images")),
             attached,
+            photo_only: false,
+        }
+    }
+
+    /// Exact regular photo from a persisted attachment manifest. It must
+    /// never grant a project root or a directory of sibling files.
+    pub fn photo(path: &Path) -> Self {
+        Self {
+            project: PathBuf::new(),
+            generated: None,
+            attached: Arc::from([path.to_owned()]),
+            photo_only: true,
         }
     }
 
@@ -42,6 +59,21 @@ impl Scope {
     /// filesystem root can grant local file access through a visual.
     pub fn resolve(&self, name: &str) -> Result<PathBuf, &'static str> {
         super::validate_file_reference(name).map_err(|_| INVALID)?;
+        if self.photo_only {
+            let path = Path::new(name);
+            if !path.is_absolute()
+                || self.attached.first().is_none_or(|p| p != path)
+                || crate::composer::image_mime(path).is_none()
+                || !path.symlink_metadata().is_ok_and(|m| m.is_file())
+            {
+                return Err(INVALID);
+            }
+            let path = path.canonicalize().map_err(|_| MISSING)?;
+            if crate::composer::image_mime(&path).is_none() {
+                return Err(INVALID);
+            }
+            return Ok(path);
+        }
         let root = &self.project;
         if !root.is_absolute()
             || root.parent().is_none()
@@ -131,7 +163,8 @@ fn sensitive(part: &str) -> bool {
             | "auth.json"
             | "credentials.json"
             | ".env"
-    ) || name.starts_with(".env.")
+    ) || name.ends_with(".db.threads")
+        || name.starts_with(".env.")
         || name.ends_with(".pem")
         || name.ends_with(".p12")
         || name.ends_with(".pfx")

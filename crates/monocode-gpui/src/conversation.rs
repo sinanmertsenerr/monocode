@@ -633,8 +633,9 @@ impl Conversation {
             }
             cx.notify();
         });
-        let transcript = cx.new(|_| {
+        let transcript = cx.new(|cx| {
             let mut view = TranscriptView::new();
+            view.bind_visual_archive(store.clone(), summary.id, cx);
             view.identity(&summary.provider, Kind::from_id(&summary.provider).label());
             view.file_link_base = Some(summary.cwd.clone());
             view

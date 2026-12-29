@@ -6,6 +6,7 @@ use monocode_core::visual::VisualDocument;
 // Each view owns a bounded script interpreter. Long conversations must not
 // keep one interpreter alive for every visual that has ever been painted.
 const RETAINED_VISUALS: usize = 8;
+pub(super) type Publications = HashMap<(usize, String), (usize, Arc<VisualDocument>)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MediaRef {
@@ -14,10 +15,24 @@ pub(super) struct MediaRef {
     line: usize,
 }
 
-#[derive(PartialEq, Eq)]
 enum Source {
+    Automatic(Arc<monocode_core::visual::Node>),
     Program(Arc<VisualDocument>),
     Files(Vec<MediaRef>),
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Automatic(a), Self::Automatic(b)) => {
+                Arc::ptr_eq(a, b)
+                    || serde_json::to_vec(a.as_ref()).ok() == serde_json::to_vec(b.as_ref()).ok()
+            }
+            (Self::Program(a), Self::Program(b)) => a == b,
+            (Self::Files(a), Self::Files(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 fn media_target(run: &crate::markdown_model::InlineRun) -> bool {
@@ -111,11 +126,133 @@ pub(super) fn delivered_media(text: &str) -> bool {
         })
 }
 
+// Reconstruct the visual from a settled turn only. History and live chat use
+// the same rules. Never replace or rewrite the provider's answer.
+pub(crate) fn story(
+    rows: &[Row],
+    turn: usize,
+    end: usize,
+    answer: &str,
+) -> Option<monocode_core::visual::Node> {
+    if turn == 0
+        || turn >= end
+        || end > rows.len()
+        || answer.len() > 64 * 1024
+        || answer.trim().is_empty()
+        || answer.trim_start().starts_with("```")
+        || answer.contains("![")
+        || answer.contains("](visual:")
+    {
+        return None;
+    }
+    let prompt = rows[..turn]
+        .iter()
+        .rposition(|row| row.first && row.is_prompt())?;
+    if rows[prompt].role != "user" {
+        return None;
+    }
+    let prompt: String = rows[prompt..turn].iter().map(|r| r.text.as_str()).collect();
+    let prompt = prompt.trim().replace('İ', "i").to_lowercase();
+    if prompt.starts_with('/')
+        || [
+            "sadece metin",
+            "yalnızca metin",
+            "salt metin",
+            "görsel istemiyorum",
+            "görsel kullanma",
+            "sadece kod",
+            "text only",
+            "text-only",
+            "no visuals",
+            "code only",
+        ]
+        .iter()
+        .any(|term| prompt.contains(term))
+    {
+        return None;
+    }
+    let mut tools = Vec::new();
+    let mut budget = 2 * 1024 * 1024usize;
+    let mut at = turn;
+    while at < end {
+        let mut next = at + 1;
+        while next < end && !rows[next].first {
+            next += 1;
+        }
+        match rows[at].role.as_str() {
+            "visual" | "error" => return None,
+            "assistant" => {
+                if rows[at..next].iter().any(|r| r.text.contains("![")) {
+                    return None;
+                }
+            }
+            "tool" => {
+                // Tool payloads can be huge. Never scan unrestricted output or
+                // infer changes from arbitrary terminal text.
+                if tools.len() >= 128 {
+                    return None;
+                }
+                for row in &rows[at..next] {
+                    budget = budget.checked_sub(row.text.len())?;
+                }
+                let json: String = rows[at..next].iter().map(|r| r.text.as_str()).collect();
+                if let Ok(call) = serde_json::from_str::<ToolCall>(&json) {
+                    if matches!(call.state, ToolState::Running | ToolState::Cancelled) {
+                        return None;
+                    }
+                    tools.push(call);
+                }
+            }
+            _ => {}
+        }
+        at = next;
+    }
+    if answer.contains("](") && !file_views(answer).is_empty() {
+        return None;
+    }
+    automatic::explain(answer, &tools.iter().collect::<Vec<_>>())
+}
+
+/// Standalone Markdown deliverables, including images supplied by a provider.
+pub(crate) fn file_views(answer: &str) -> Vec<monocode_core::visual::FileView> {
+    if answer.len() > 256 * 1024 || !answer.contains("](") {
+        return vec![];
+    }
+    crate::markdown_model::parse_full(answer)
+        .blocks
+        .iter()
+        .flat_map(|b| markdown::rows(&b.block))
+        .filter_map(|row| media_references(&row))
+        .flatten()
+        .take(16)
+        .map(|m| monocode_core::visual::FileView {
+            path: m.path,
+            poster: None,
+            line: m.line,
+        })
+        .collect()
+}
+
 impl Source {
     fn view(&self, cx: &mut Context<VisualView>) -> VisualView {
         use monocode_core::visual::{Node, ShowcaseItem};
         match self {
             Self::Program(document) => VisualView::new((**document).clone(), cx),
+            Self::Automatic(tree) => {
+                let mut view = VisualView::media((**tree).clone(), cx);
+                if let Node::Showcase { items, .. } = tree.as_ref() {
+                    let heading = if items
+                        .iter()
+                        .all(|item| matches!(item.view, Node::Card { .. }))
+                    {
+                        "Seçenekler"
+                    } else {
+                        "Dosya değişiklikleri"
+                    };
+                    view.set_inline(Some(heading.into()), cx);
+                }
+                view
+            }
             Self::Files(files) => {
                 let items = files
                     .iter()
@@ -177,6 +314,29 @@ pub(crate) fn placements(text: &str, out: &mut HashSet<String>) {
 }
 
 impl TranscriptView {
+    pub(crate) fn bind_visual_archive(
+        &mut self,
+        store: crate::runtime::Database,
+        id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let directory = cx.background_executor().spawn(async move {
+            let store = crate::runtime::locked(&store).ok()?;
+            store.visual_archive(id).ok().flatten()
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(archive) = directory.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.visual_archive = Some(archive);
+                this.remeasure_visual_rows();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn visual_view(
         &mut self,
         message: (usize, usize),
@@ -244,10 +404,78 @@ impl TranscriptView {
         cached.touched = Instant::now();
         let view = cached.view.clone();
         let base = self.file_link_base.as_deref();
+        let archive = self
+            .visual_archive
+            .as_ref()
+            .and_then(|archive| match &cached.document {
+                Source::Program(doc) => {
+                    Some(archive.visual(&doc.id, self.source.get(message.0)?.sent_at))
+                }
+                _ => self
+                    .source
+                    .get(message.0)?
+                    .sent_at
+                    .map(|at| archive.row(at)),
+            });
         view.update(cx, |view, cx| {
+            view.set_archive(archive, cx);
             view.set_scope(base, cached.attached.clone(), cx)
         });
         view
+    }
+
+    pub(super) fn automatic_row(
+        &mut self,
+        key: (usize, usize),
+        tree: Arc<monocode_core::visual::Node>,
+        folds: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let expanded = self.expanded.contains(&key.0);
+        let toggle = folds.then(|| {
+            let label = if expanded {
+                "Metni gizle"
+            } else {
+                "Özgün metni göster"
+            };
+            div().flex().pt_1().child(
+                div()
+                    .id(("story-source", key.0))
+                    .debug_selector(|| "story-source".into())
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .focusable()
+                    .tab_stop(true)
+                    .aria_expanded(expanded)
+                    .text_size(px(14.))
+                    .text_color(content(0.86))
+                    .py_1()
+                    .px_2()
+                    .rounded_md()
+                    .focus_visible(|s| s.bg(content(0.12)))
+                    .hover(|s| s.bg(content(0.09)))
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle(key.0, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            this.toggle(key.0, cx);
+                            cx.stop_propagation();
+                        }
+                    })),
+            )
+        });
+        div()
+            .debug_selector(|| "automatic-visual".into())
+            .w_full()
+            .min_w_0()
+            .py_2()
+            .child(self.visual_view(key, Source::Automatic(tree), cx))
+            .children(toggle)
+            .into_any_element()
     }
 
     pub(super) fn media_row(
@@ -281,13 +509,58 @@ impl TranscriptView {
             .into_any_element()
     }
 
-    /// The published visual `id`, by its message's start, from the source:
-    /// placed visuals have no row of their own.
-    fn published(&mut self, id: &str) -> Option<(usize, Arc<VisualDocument>)> {
-        if let Some(found) = self.published.get(id) {
+    /// A placement belongs to the most recent publication *preceding* the
+    /// answer. Join storage chunks as an embed can straddle a row boundary.
+    pub(super) fn index_placements(&mut self, start: usize) -> bool {
+        let start = self
+            .source
+            .get(start)
+            .filter(|r| !r.first)
+            .and_then(|_| self.source[..start].iter().rposition(|r| r.first))
+            .unwrap_or(start);
+        if start == 0 {
+            self.published.clear();
+        } else {
+            self.published.retain(|(answer, _), _| *answer < start);
+        }
+        let mut at = start;
+        while at < self.source.len() {
+            if !self.source[at].first || self.source[at].role != "assistant" {
+                at += 1;
+                continue;
+            }
+            let mut end = at + 1;
+            while end < self.source.len() && !self.source[end].first {
+                end += 1;
+            }
+            if self.source[at..end]
+                .iter()
+                .any(|row| row.text.contains(']'))
+            {
+                let text: String = self.source[at..end]
+                    .iter()
+                    .map(|row| row.text.as_str())
+                    .collect();
+                let mut ids = HashSet::new();
+                placements(&text, &mut ids);
+                for id in ids {
+                    self.published(&id, at);
+                }
+            }
+            at = end;
+        }
+        let next = self.published.values().map(|(at, _)| *at).collect();
+        let changed = self.placed != next;
+        self.placed = next;
+        changed
+    }
+
+    fn published(&mut self, id: &str, before: usize) -> Option<(usize, Arc<VisualDocument>)> {
+        let key = (before, id.to_owned());
+        if let Some(found) = self.published.get(&key) {
             return Some(found.clone());
         }
-        let mut at = self.source.len();
+        let mut at = before.min(self.source.len());
         while at > 0 {
             at -= 1;
             if self.source[at].role != "visual" || !self.source[at].first {
@@ -310,7 +583,7 @@ impl TranscriptView {
                 continue;
             };
             let found = (at, Arc::new(document));
-            self.published.insert(id.to_owned(), found.clone());
+            self.published.insert(key, found.clone());
             return Some(found);
         }
         None
@@ -321,9 +594,10 @@ impl TranscriptView {
         &mut self,
         id: &str,
         caption: &str,
+        before: usize,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let Some((message, document)) = self.published(id) else {
+        let Some((message, document)) = self.published(id, before) else {
             return div()
                 .text_size(px(13.))
                 .text_color(content(0.5))
@@ -353,7 +627,7 @@ impl TranscriptView {
     pub(super) fn remeasure_visual_rows(&mut self) {
         for ix in 0..self.rows.len() {
             let visual = match &self.rows[ix].body {
-                Body::Visual(_) => true,
+                Body::Visual(_) | Body::Automatic { .. } => true,
                 Body::Markdown(md) => dynamic_row(md),
                 _ => false,
             };
@@ -384,6 +658,111 @@ mod tests {
             title: "Interactive result".into(),
             source: "return () => visual.text('Ready');".into(),
         }
+    }
+
+    #[gpui::test]
+    fn repeated_ids_and_split_placements_do_not_rewrite_old_answers(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            let doc = |title: &str| {
+                let mut doc = document("same");
+                doc.title = title.into();
+                row("visual", serde_json::to_string(&doc).unwrap())
+            };
+            let mut tail = row("assistant", "al:same)".into());
+            tail.first = false;
+            view.replace_history(
+                vec![
+                    row("user", "1".into()),
+                    doc("old"),
+                    row("assistant", "![one](visu".into()),
+                    tail,
+                    row("user", "2".into()),
+                    doc("new"),
+                    row("assistant", "![two](visual:same)".into()),
+                    doc("unplaced"),
+                ],
+                cx,
+            );
+            assert_eq!(view.placed, HashSet::from([1, 5]));
+            assert_eq!(view.published("same", 6).unwrap().1.title, "new");
+            assert_eq!(view.published("same", 2).unwrap().1.title, "old");
+            assert!(view.published("same", 1).is_none());
+            assert!(
+                view.rows
+                    .iter()
+                    .any(|r| matches!(&r.body,Body::Visual(d) if d.title=="unplaced"))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn automatic_summary_appears_once_at_settle_and_keeps_the_answer(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        let answer = "Seçenekler\n\n- A — Daha sade.\n- B — Daha ayrıntılı.";
+        let rows = vec![
+            row("user", "Bir fikir ver".into()),
+            row("assistant", answer.into()),
+        ];
+        let count = |v: &TranscriptView| {
+            v.rows
+                .iter()
+                .filter(|r| matches!(r.body, Body::Automatic { .. }))
+                .count()
+        };
+        view.update(cx, |view, cx| {
+            view.streaming(true, cx);
+            view.patch(0, rows.clone(), cx);
+            assert_eq!(count(view), 0);
+            view.streaming(false, cx);
+            for reveal in view.reveals.values_mut() {
+                reveal.settle(Instant::now());
+            }
+            view.rebuild(0, cx);
+            assert_eq!(count(view), 1);
+            assert_eq!(view.source[1].text, answer);
+            assert!(
+                !view
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r.body, Body::Markdown(_)) && r.key == (1, 16))
+            );
+            view.toggle(1, cx);
+            assert!(
+                view.rows
+                    .iter()
+                    .any(|r| matches!(r.body, Body::Markdown(_)) && r.key == (1, 16))
+            );
+            view.toggle(1, cx);
+            view.replace_history(rows.clone(), cx);
+            assert_eq!(count(view), 1);
+            let mut explicit = rows.clone();
+            explicit.insert(
+                1,
+                row(
+                    "visual",
+                    serde_json::to_string(&document("manual")).unwrap(),
+                ),
+            );
+            view.replace_history(explicit, cx);
+            assert_eq!(count(view), 0);
+            let mut only_text = rows;
+            only_text[0].text = "SADECE METİN".into();
+            view.replace_history(only_text, cx);
+            assert_eq!(count(view), 0);
+        });
+    }
+
+    #[test]
+    fn delivered_images_suppress_inferred_duplicates_and_keep_local_paths() {
+        let answer = "Seçenekler\n\n- A — Daha sade.\n- B — Daha ayrıntılı.\n\n![A](first.png) ![B](second.png)";
+        let rows = vec![
+            row("user", "Bir fikir ver".into()),
+            row("assistant", answer.into()),
+        ];
+        assert!(story(&rows, 1, rows.len(), answer).is_none());
+        assert_eq!(file_views(answer).len(), 2);
+        assert!(file_views("![A](https://example.org/first.png)").is_empty());
     }
 
     #[gpui::test]
@@ -530,4 +909,18 @@ mod delivered_files {
             assert!(!view.rows.iter().any(|r|matches!(&r.body,Body::Markdown(md) if markdown::row_text(md)=="Dosyaları inceliyorum.")));
         });
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn example_story(name: &str) -> monocode_core::visual::Node {
+    let mut call = ToolCall::new("edit-1", "Edit");
+    call.state = ToolState::Completed;
+    call.input=serde_json::json!({
+        "file_path":"src/teslimat.ts","old_string":"const kapasite = 3;","new_string":"const kapasite = 5;"
+    }).to_string();
+    match name {
+        "ideas"=>automatic::explain("İki seçenek\n\n- **Kısa kasa** — Alçak geçitlere sığar.\n- **Yüksek kasa** — Daha büyük paketler taşır.",&[]),
+        "results"=>automatic::explain("Kapasite değişti.",&[&call]),
+        _=>None,
+    }.unwrap()
 }

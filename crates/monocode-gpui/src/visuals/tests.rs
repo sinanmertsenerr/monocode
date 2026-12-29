@@ -540,6 +540,8 @@ fn showcase_headless_native_frames() {
         ("light", 820., 488., example, true),
         ("files", 840., 416., files.as_str(), false),
         ("budget", 620., 370., budget, false),
+        ("ideas", 750., 204., example, false),
+        ("results", 710., 286., example, false),
     ] {
         let mut cx = gpui::HeadlessAppContext::with_platform(
             Arc::new(gpui_apple::AppleTextSystem::new()),
@@ -568,12 +570,18 @@ fn showcase_headless_native_frames() {
                 );
                 assert_eq!(surface().a, 1.);
                 let view = cx.new(|cx| {
-                    let mut view = VisualView::new(document(source), cx);
+                    let mut view = if matches!(name, "ideas" | "results") {
+                        VisualView::media(crate::transcript::visuals::example_story(name), cx)
+                    } else {
+                        VisualView::new(document(source), cx)
+                    };
                     assert!(view.error.is_none(), "{:?}", view.error);
                     view.set_root(Some(env!("CARGO_MANIFEST_DIR")), cx);
                     view.set_inline(
                         Some(
                             match name {
+                                "ideas" => "Seçenekler",
+                                "results" => "Dosya değişiklikleri",
                                 "files" => "Dosyalar sohbette nasıl görünüyor?",
                                 "budget" => "Dört efekti de alırsam ne kalır?",
                                 _ => "Hangi kasa teslimat için daha uygun?",
@@ -612,9 +620,18 @@ fn showcase_headless_native_frames() {
         assert!(
             frame
                 .pixels()
-                .filter(|p| p.0[0].abs_diff(p.0[1]) > 50)
+                .filter(|p| p.0[0] > 172 && p.0[1] > 172 && p.0[2] > 172)
                 .count()
                 > 100,
+            "{name} must include legible content"
+        );
+        assert!(
+            matches!(name, "ideas" | "results")
+                || frame
+                    .pixels()
+                    .filter(|p| p.0[0].abs_diff(p.0[1]) > 50)
+                    .count()
+                    > 100,
             "{name} must contain the preview"
         );
     }
@@ -673,4 +690,93 @@ fn side_by_side_orbit_and_reset_survive_focus(cx: &mut TestAppContext) {
     click(v, "visual-camera-reset-root");
     assert_eq!(yaw(v, "root/0"), 0.);
     assert_eq!(yaw(v, "root/2"), 0.);
+}
+
+#[gpui::test]
+fn verification_needs_a_visible_frame_and_resets_for_new_content(cx: &mut TestAppContext) {
+    use verification::Status;
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            cx.new(|cx| {
+                VisualView::new(
+                    document("return ()=>visual.scene([visual.object({kind:'box'})]);"),
+                    cx,
+                )
+            })
+        })
+        .unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+        w.present_if_needed();
+    });
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.draw_status(), Status::Drawn);
+            view.checks.clear();
+            assert_eq!(view.draw_status(), Status::Pending);
+        })
+        .unwrap();
+    visual.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    visual.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+        w.present_if_needed();
+    });
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.draw_status(), Status::Pending)
+        })
+        .unwrap();
+    visual.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    visual.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+        w.present_if_needed();
+    });
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.draw_status(), Status::Drawn)
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_blank_canvas_cannot_use_its_heading_or_card_as_paint_evidence(cx: &mut TestAppContext) {
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            cx.new(|cx| {
+                VisualView::media(
+                    Node::Canvas {
+                        width: 240.,
+                        height: 80.,
+                        shapes: vec![Shape::Rect {
+                            x: 400.,
+                            y: 400.,
+                            width: 20.,
+                            height: 20.,
+                            color: ThemeColor::Ink,
+                        }],
+                    },
+                    cx,
+                )
+            })
+        })
+        .unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+        w.present_if_needed();
+    });
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.draw_status(), verification::Status::Failed)
+        })
+        .unwrap();
 }

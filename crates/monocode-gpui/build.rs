@@ -50,6 +50,7 @@ fn build_macos(dir: &std::path::Path) {
     for file in [
         "macos/ModelPreview.swift",
         "macos/ChatThumbnail.swift",
+        "macos/ChatLive.swift",
     ] {
         println!("cargo:rerun-if-changed={file}");
         swift.arg(file);

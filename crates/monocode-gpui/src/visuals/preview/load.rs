@@ -4,7 +4,7 @@ use crate::syntax::{self, HighlightRequest};
 use monocode_core::visual::{Geometry, preview};
 use std::{
     fs::File,
-    io::{BufReader, Cursor, Read},
+    io::{BufReader, Cursor, Read, Seek},
     path::Path,
 };
 
@@ -22,6 +22,7 @@ enum Format {
     Mesh,
     Audio,
     Video,
+    Web,
     Document,
     Table,
     Diagram,
@@ -30,9 +31,10 @@ enum Format {
 
 fn format(ext: &str) -> Format {
     match ext {
+        "htm" | "html" => Format::Web,
         "blend" | "blend1" | "blend2" => Format::Blender,
         "obj" | "stl" => Format::Mesh,
-        "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" => Format::Image,
+        "svg" | "png" | "jpg" | "jpeg" | "gif" | "apng" | "webp" | "bmp" | "ico" => Format::Image,
         "wav" | "aiff" | "aif" | "aac" | "caf" | "mp3" | "m4a" | "flac" => Format::Audio,
         "mov" | "mp4" | "m4v" | "mkv" | "webm" | "avi" | "mpg" | "mpeg" => Format::Video,
         "pdf" | "glb" | "usd" | "usda" | "usdz" | "usdc" | "dae" | "gltf" | "fbx" | "3mf"
@@ -56,11 +58,25 @@ pub(super) fn diagram(path: &str) -> bool {
 
 // Open the original raster only on an explicit click. Pages, vector files,
 // embedded thumbnails and rendered model views use their verified pixels.
-fn large_raster(path: &Path, image: &RenderImage) -> Option<PathBuf> {
+pub(super) fn large_raster(path: &Path, image: &RenderImage) -> Option<PathBuf> {
     let size = image.size(0);
     (size.width.0.max(size.height.0) >= SIDE as i32
         && matches!(extension(path).as_str(), "png" | "jpg" | "jpeg" | "webp"))
     .then(|| path.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn play_label(path: &Path, bytes: u64) -> Option<&'static str> {
+    if bytes == 0 {
+        return None;
+    }
+    match format(&extension(path)) {
+        Format::Web if bytes <= MAX_TEXT => Some("Tasarımı aç"),
+        Format::Document if extension(path) == "glb" && bytes <= MAX_IMAGE => Some("3B döndür"),
+        Format::Video => Some("Videoyu oynat"),
+        Format::Audio => Some("Sesi oynat"),
+        _ => None,
+    }
 }
 
 pub(super) fn open_label(path: &Path) -> &'static str {
@@ -74,7 +90,14 @@ pub(super) fn open_label(path: &Path) -> &'static str {
 }
 
 fn open(path: &Path) -> Result<(File, u64), String> {
-    let file = File::open(path).map_err(|_| MISSING)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| MISSING)?;
     let meta = file.metadata().map_err(|_| MISSING)?;
     if !meta.is_file() {
         return Err(MISSING.into());
@@ -103,10 +126,15 @@ pub(super) fn read(
             start,
         } => {
             return Ok(Artifact {
+                storage: Storage::None,
+                animated: false,
+                alternate: None,
                 path: None,
                 original: None,
                 bytes: source.len() as u64,
-                label: if language.is_empty() {
+                label: if matches!(language.as_str(), "diff" | "patch") {
+                    "Kod farkı".into()
+                } else if language.is_empty() {
                     "Kod".into()
                 } else {
                     language.clone()
@@ -118,10 +146,37 @@ pub(super) fn read(
         Request::File { path, poster, line } => (path, poster, *line),
     };
     let scope = scope.ok_or("Önizleme için yerel bir proje gerekli.")?;
-    let path = scope.resolve(name)?;
-    let (input, bytes) = open(&path)?;
+    let path = match scope.resolve(name) {
+        Ok(path) => path,
+        Err(error) => {
+            // A separately rendered poster can still be the only surviving
+            // view of a moved scene. It must pass its own scope check.
+            if let Some(poster) = poster
+                && let Ok(path) = scope.resolve(poster)
+                && let Ok((input, bytes)) = open(&path)
+                && let Some(image) = picture(&input, bytes, &extension(&path), renderer)
+            {
+                return Ok(Artifact {
+                    path: None,
+                    original: None,
+                    bytes,
+                    animated: false,
+                    storage: Storage::None,
+                    alternate: None,
+                    pages: 1,
+                    label: "Kapak görseli · Kaynak bulunamadı".into(),
+                    content: Content::Picture(image),
+                });
+            }
+            return Err(error.into());
+        }
+    };
+    let (mut input, bytes) = open(&path)?;
     let ext = extension(&path);
     let mut item = Artifact {
+        storage: Storage::None,
+        animated: false,
+        alternate: None,
         path: Some(path.clone()),
         original: None,
         bytes,
@@ -131,6 +186,11 @@ pub(super) fn read(
             "Bu biçimin önizlemesi yok. Dosyayı açarak inceleyebilirsin.".into(),
         ),
     };
+    let kind = format(&ext);
+    if kind == Format::Blender && bytes <= MAX_IMAGE {
+        item.alternate = preview::blend_mesh(BufReader::new(&input)).map(|(v, i)| model(v, i));
+        input.rewind().map_err(|_| MISSING)?;
+    }
     if let Some(name) = poster {
         monocode_core::visual::validate_file_reference(name)?;
         // Losing a separately saved render must not make the source vanish.
@@ -149,12 +209,28 @@ pub(super) fn read(
         item.content = Content::Info("Dosya boş.".into());
         return Ok(item);
     }
-    let kind = format(&ext);
     match kind {
+        Format::Web => {
+            item.label = "Web tasarımı".into();
+            item.content = Content::Info(
+                if bytes > MAX_TEXT {
+                    "Web önizlemesi için dosya 2 MB veya daha küçük olmalı."
+                } else if cfg!(target_os = "macos") {
+                    "Yerel HTML ve CSS · İnternet ve sayfa betikleri kapalı."
+                } else {
+                    "Web önizlemesi macOS’ta kullanılabilir."
+                }
+                .into(),
+            );
+        }
         Format::Blender => match preview::blend_thumbnail(BufReader::new(input.take(MAX_IMAGE))) {
             Ok(Some(img)) => {
                 item.content = Content::Picture(pixels(img));
                 item.label = "Blender · Kayıtlı görünüm".into();
+            }
+            _ if item.alternate.is_some() => {
+                item.label = "Blender · Statik 3B geometri".into();
+                item.content = Content::Model(item.alternate.take().unwrap());
             }
             Ok(None) => {
                 item.content = Content::Info(
@@ -173,13 +249,7 @@ pub(super) fn read(
                     preview::mesh(&sample(&input, 8 * 1024 * 1024)?, &ext)
             {
                 item.label = format!("3B geometri · {} üçgen", indices.len());
-                item.content = Content::Model(Arc::from([SceneObject {
-                    geometry: Geometry::Mesh { vertices, indices },
-                    position: [0.; 3],
-                    rotation: [0.; 3],
-                    scale: [1.; 3],
-                    color: ThemeColor::Series6,
-                }]));
+                item.content = Content::Model(model(vertices, indices));
             } else {
                 item.content = Content::Info(
                     "Model çok büyük veya geometrisi okunamadı. Render görselini kullanabilirsin."
@@ -188,11 +258,13 @@ pub(super) fn read(
             }
         }
         Format::Image => {
-            if let Some(image) = picture(&input, bytes, &ext, renderer) {
+            if let Some((image, animated)) = image_and_motion(&input, bytes, &ext, renderer) {
+                item.animated = animated;
                 item.original = large_raster(&path, &image);
                 item.content = Content::Picture(image);
-                if ext == "gif" {
-                    item.label = "İlk kare".into();
+                if animated {
+                    item.original = None;
+                    item.label = "Animasyon".into();
                 }
             } else {
                 item.content = Content::Info("Görsel çok büyük veya okunamıyor.".into());
@@ -268,7 +340,17 @@ pub(super) fn read(
     Ok(item)
 }
 
-fn extension(path: &Path) -> String {
+pub(super) fn model(vertices: Vec<[f32; 3]>, indices: Vec<[usize; 3]>) -> Arc<[SceneObject]> {
+    Arc::from([SceneObject {
+        geometry: Geometry::Mesh { vertices, indices },
+        position: [0.; 3],
+        rotation: [0.; 3],
+        scale: [1.; 3],
+        color: ThemeColor::Series6,
+    }])
+}
+
+pub(super) fn extension(path: &Path) -> String {
     path.extension()
         .unwrap_or_default()
         .to_string_lossy()
@@ -304,7 +386,7 @@ fn as_text(bytes: &[u8], cut: bool) -> Option<String> {
     }
 }
 
-fn code(text: &str, language: &str, start: usize, mut more: bool) -> Content {
+pub(super) fn code(text: &str, language: &str, start: usize, mut more: bool) -> Content {
     let mut lines = Vec::new();
     let mut bytes = 0;
     for line in text.lines() {
@@ -328,6 +410,7 @@ fn code(text: &str, language: &str, start: usize, mut more: bool) -> Content {
     })
     .ok();
     Content::Code(Code {
+        diff: matches!(language, "diff" | "patch"),
         source,
         start,
         highlighted,
@@ -383,6 +466,15 @@ fn picture(
     ext: &str,
     renderer: &gpui::SvgRenderer,
 ) -> Option<Arc<RenderImage>> {
+    image_and_motion(file, len, ext, renderer).map(|(image, _)| image)
+}
+
+fn image_and_motion(
+    file: &File,
+    len: u64,
+    ext: &str,
+    renderer: &gpui::SvgRenderer,
+) -> Option<(Arc<RenderImage>, bool)> {
     if len > MAX_IMAGE {
         return None;
     }
@@ -400,9 +492,41 @@ fn picture(
                 &parsed,
                 gpui::SvgSize::Size(size(gpui::DevicePixels(960), gpui::DevicePixels(960))),
             )
-            .ok();
+            .ok()
+            .map(|img| (img, false));
     }
-    decode(&data)
+    let animated = animation::animated(&data);
+    let mut image = decode(&data)?;
+    if animated
+        && !snapshot::valid_pixels(&image)
+        && let Ok(Some(clip)) = animation::decode(&data)
+    {
+        // Some animations start on a transparent frame. Use the first
+        // visible frame as the still without changing playback timing.
+        for i in 0..clip.image.frame_count() {
+            let bytes = clip.image.as_bytes(i)?;
+            if bytes.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
+                let size = clip.image.size(i);
+                let raw = image::RgbaImage::from_raw(
+                    size.width.0 as u32,
+                    size.height.0 as u32,
+                    bytes.to_vec(),
+                )?;
+                image = Arc::new(RenderImage::new(vec![image::Frame::new(raw)]));
+                break;
+            }
+        }
+    }
+    Some((image, animated))
+}
+
+pub(super) fn motion(path: &Path) -> Result<animation::Animation, &'static str> {
+    let (file, len) = open(path).map_err(|_| MISSING)?;
+    if len > MAX_IMAGE {
+        return Err("Animasyon 32 MB sınırını aşıyor.");
+    }
+    let data = sample(&file, MAX_IMAGE + 1).map_err(|_| MISSING)?;
+    animation::decode(&data)?.ok_or("Bu dosyada oynatılabilir kare yok.")
 }
 
 pub(super) fn decode(data: &[u8]) -> Option<Arc<RenderImage>> {

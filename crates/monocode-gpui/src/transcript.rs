@@ -1,4 +1,5 @@
 pub(crate) mod attachments;
+mod automatic;
 pub(crate) mod burst;
 mod continued;
 pub(crate) mod dates;
@@ -22,7 +23,7 @@ pub(crate) mod selection;
 pub(crate) mod tasks;
 mod tools;
 mod user_links;
-mod visuals;
+pub(crate) mod visuals;
 #[cfg(test)]
 pub(crate) use visuals::placements;
 
@@ -149,6 +150,10 @@ enum Body {
     /// A dithered break between text replies in one Mono turn.
     MonoDivider,
     Visual(Arc<monocode_core::visual::VisualDocument>),
+    Automatic {
+        tree: Arc<monocode_core::visual::Node>,
+        folds: bool,
+    },
     Plain(SharedString),
     Interjection(monocode_core::transcript::Interjection),
     /// An orchestrator lead's wake-up turn: one line, expanding to what the
@@ -773,11 +778,11 @@ pub(crate) struct TranscriptView {
     source: Vec<Row>,
     source_bytes: usize,
     attachment_images: HashMap<String, gpui::Entity<attachments::Photo>>,
+    visual_archive: Option<monocode_core::visual::preview::Archive>,
     visuals: HashMap<(usize, usize), visuals::CachedVisual>,
-    /// Visual ids the answers place in their prose.
-    placed: HashSet<String>,
-    /// Placed visuals by id: their message's start and document.
-    published: HashMap<String, (usize, Arc<monocode_core::visual::VisualDocument>)>,
+    /// Index placements by message so a later use of an id never rewrites history.
+    placed: HashSet<usize>,
+    published: visuals::Publications,
     history_position: Option<history::HistoryPosition>,
     history_start: usize,
     history_loading: bool,
@@ -2139,8 +2144,9 @@ impl TranscriptView {
         let retry = message.id.clone();
         let discard = message.id.clone();
         let attachments = attachments::Attachment::from_paths(&message.attachments);
-        let attachment_body = (!attachments.is_empty())
-            .then(|| self.attachment_row(&attachments, &format!("pending-{}", message.id), cx));
+        let attachment_body = (!attachments.is_empty()).then(|| {
+            self.attachment_row(&attachments, &format!("pending-{}", message.id), None, cx)
+        });
         div()
             .id(SharedString::from(format!("mono-pending-{}", message.id)))
             .debug_selector(|| "mono-pending-message".into())
@@ -2660,6 +2666,7 @@ impl TranscriptView {
             source: Vec::new(),
             source_bytes: 0,
             attachment_images: HashMap::new(),
+            visual_archive: None,
             visuals: HashMap::new(),
             placed: HashSet::new(),
             published: HashMap::new(),
@@ -3351,17 +3358,7 @@ impl TranscriptView {
                 .get(at)
                 .is_some_and(|row| matches!(row.role.as_str(), "visual" | "assistant"))
         });
-        if start == 0 {
-            self.placed.clear();
-        }
-        self.published.retain(|_, (at, _)| *at < start);
-        let placed = self.placed.len();
-        for row in &self.source[start..] {
-            if row.role == "assistant" {
-                visuals::placements(&row.text, &mut self.placed);
-            }
-        }
-        let placed = self.placed.len() != placed;
+        let placed = self.index_placements(start);
         if known == 0 && self.mono && !self.streaming {
             self.history_start = history::page_start(&self.source, self.source.len());
         }
@@ -3935,9 +3932,8 @@ impl TranscriptView {
                 // An answer that places the visual draws it in its prose. While
                 // the turn runs, the call that published it stands for it, so
                 // it never appears above the answer and then jumps into it.
-                let elsewhere = document.as_ref().is_some_and(|document| {
-                    self.placed.contains(&document.id) || (self.streaming && at >= self.live_start)
-                });
+                let elsewhere = document.is_some()
+                    && (self.placed.contains(&at) || (self.streaming && at >= self.live_start));
                 if !elsewhere {
                     let body = match document {
                         Some(document) => Body::Visual(Arc::new(document)),
@@ -4106,6 +4102,40 @@ impl TranscriptView {
                     });
                 }
                 markdown_blocks = cached;
+                if final_answer == Some(at)
+                    && ready
+                    && !self.document
+                    && !self.side_question
+                    && !(self.streaming && turn_end == self.source.len())
+                    && !self.reveals.get(&at).is_some_and(PacedText::behind)
+                    && let Some(tree) = visuals::story(&self.source, turn, turn_end, &text)
+                    && let Some(offset) = self.rows[first..]
+                        .iter()
+                        .position(|r| matches!(r.body, Body::Markdown(_)))
+                {
+                    // Preserve the original Markdown row keys for selection, search,
+                    // copy, reveal timing and retained measurements.
+                    let folds = automatic::covers_answer(&text, &tree);
+                    if folds && !self.expanded.contains(&at) {
+                        self.rows.truncate(first + offset);
+                    }
+                    self.rows.insert(
+                        first + offset,
+                        UiRow {
+                            key: (0, 0),
+                            body: Body::Automatic {
+                                tree: Arc::new(tree),
+                                folds,
+                            },
+                            message,
+                            first: false,
+                            last: false,
+                            work: false,
+                            work_tail: false,
+                            thought_phase: None,
+                        },
+                    );
+                }
                 if let Some(paced) = self.reveals.get_mut(&at) {
                     paced.words(word_cursor, now);
                 }
@@ -4168,6 +4198,7 @@ impl TranscriptView {
                     Body::Phase { .. } => 1,
                     Body::Tool { .. } => 2,
                     Body::Reasoning => 4,
+                    Body::Automatic { .. } => 6,
                     _ => {
                         let key = prose_ordinal;
                         prose_ordinal += 1;
@@ -5259,10 +5290,12 @@ impl TranscriptView {
         } else {
             (Vec::new(), attachments.to_vec())
         };
+        let sent_at = self.source.get(message_start).and_then(|row| row.sent_at);
         let photo_body = (!photos.is_empty())
-            .then(|| self.photo_row(&photos, &format!("sent-{message_start}"), cx));
-        let attachment_body = (user && first && !bubble_files.is_empty())
-            .then(|| self.attachment_row(&bubble_files, &format!("sent-{message_start}"), cx));
+            .then(|| self.photo_row(&photos, &format!("sent-{message_start}"), sent_at, cx));
+        let attachment_body = (user && first && !bubble_files.is_empty()).then(|| {
+            self.attachment_row(&bubble_files, &format!("sent-{message_start}"), sent_at, cx)
+        });
         let step_opacity = self
             .motions
             .get(&row.key)
@@ -5276,6 +5309,7 @@ impl TranscriptView {
             Body::GitAction(card) => self.git_card_row(&card, message_start, cx),
             Body::RemotePlan(plan) => self.remote_plan_card(&plan, cx),
             Body::Visual(document) => self.visual_row(message_start, document, cx),
+            Body::Automatic { tree, folds } => self.automatic_row(row.key, tree, folds, cx),
             Body::Interjection(ref note) => {
                 let open = self.expanded.contains(&message_start);
                 let long = note.text.lines().count() > 4 || note.text.len() > 300;
@@ -5756,7 +5790,7 @@ impl TranscriptView {
                 let body = if let Part::Code { fence, lines } = &md.part {
                     self.code(fence.clone(), lines.clone(), ix, cx)
                 } else if let Part::Visual { id, caption } = &md.part {
-                    self.placed_visual(id, caption, cx)
+                    self.placed_visual(id, caption, message_start, cx)
                 } else if let Some(files) = files {
                     self.media_row(row.key, files, cx)
                 } else {

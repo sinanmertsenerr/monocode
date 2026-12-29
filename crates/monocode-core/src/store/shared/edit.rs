@@ -206,6 +206,23 @@ impl Store {
             .snapshots
             .borrow_mut()
             .insert(id, HistoryRevision::of(next));
+        // The turn is gone only after the transaction commits. A filesystem
+        // error must not turn a successful provider rewind into a failed edit.
+        if let (Ok(Some(archive)), Some((kept, removed))) = (
+            self.visual_archive(id),
+            edit.rows.split_at_checked(edit.start),
+        ) {
+            let stamp = |r: &Row| match r.role.as_str() {
+                "user" | "assistant" | "visual" if r.first => r.sent_at.filter(|&at| at != 0),
+                _ => None,
+            };
+            if let Err(error) = archive.discard(
+                kept.iter().filter_map(stamp),
+                removed.iter().filter_map(stamp),
+            ) {
+                eprintln!("Could not remove discarded conversation previews: {error}");
+            }
+        }
         Ok(())
     }
 }
@@ -223,6 +240,40 @@ mod tests {
             .unwrap();
         (store, session.id)
     }
+    #[test]
+    fn confirmed_rewind_removes_only_the_discarded_turns_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_monocode(&dir.path().join("edit.db")).unwrap();
+        let id = store.create("codex", "/project").unwrap().id;
+        store.provider_id(id, "thread").unwrap();
+        let blocks = json!([
+            {"id":"a","role":"user","text":"Earlier","providerTurnId":"first","sentAt":100},
+            {"id":"b","role":"assistant","text":"Kept","sentAt":101},
+            {"id":"c","role":"user","text":"Last","providerTurnId":"second","sentAt":200},
+            {"id":"d","role":"assistant","text":"Replaced","sentAt":201}
+        ]);
+        store
+            .shared_store_blocks(id, blocks.as_array().unwrap())
+            .unwrap();
+        let archive = store.visual_archive(id).unwrap().unwrap();
+        let key = ["photo.png"];
+        archive.row(101).save(&key, b"earlier").unwrap();
+        archive.photo(200).save(&key, b"photo").unwrap();
+        let pending = archive.row(201);
+        pending.save(&key, b"last").unwrap();
+        let rows = store.load(id).unwrap().rows;
+        let edit = store.prepare_edit_last_turn(id, &rows, None).unwrap();
+        assert_eq!(pending.read(&key).unwrap().unwrap(), b"last");
+        store.finish_edit_last_turn(id, &edit, "thread").unwrap();
+        assert!(pending.save(&["other"], b"late").is_err());
+        drop(pending);
+        drop(archive);
+        let reopened = store.visual_archive(id).unwrap().unwrap();
+        assert_eq!(reopened.row(101).read(&key).unwrap().unwrap(), b"earlier");
+        assert_eq!(reopened.photo(200).read(&key).unwrap(), None);
+        assert_eq!(reopened.row(201).read(&key).unwrap(), None);
+    }
+
     #[test]
     fn rich_prefix_and_hidden_metadata_survive_grouped_codex_turn_replacement() {
         let blocks = json!([

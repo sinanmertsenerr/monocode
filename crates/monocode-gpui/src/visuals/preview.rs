@@ -5,7 +5,12 @@ use crate::{image_lightbox, syntax::HighlightedDocument};
 use gpui::{App, ClipboardItem, HighlightStyle, RenderImage, StyledText, Task, rgb};
 use std::{path::PathBuf, sync::Arc};
 
+mod animation;
+#[cfg(target_os = "macos")]
+mod live;
 mod load;
+mod playback;
+mod snapshot;
 pub(crate) use load::media_extension;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -17,9 +22,9 @@ mod tests;
 type DecodeQueue = (async_channel::Sender<()>, async_channel::Receiver<()>);
 static DECODING: std::sync::LazyLock<DecodeQueue> =
     std::sync::LazyLock::new(|| async_channel::bounded(2));
-struct DecodePermit;
+pub(crate) struct DecodePermit;
 impl DecodePermit {
-    async fn acquire() -> Self {
+    pub(crate) async fn acquire() -> Self {
         DECODING.0.send(()).await.expect("static receiver");
         Self
     }
@@ -69,6 +74,7 @@ enum Request {
 }
 
 struct Code {
+    diff: bool,
     source: String,
     start: usize,
     highlighted: Option<HighlightedDocument>,
@@ -82,7 +88,19 @@ enum Content {
     Wave(Vec<f32>),
     Info(String),
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Storage {
+    #[default]
+    None,
+    Saved,
+    Restored,
+    Failed,
+}
+
 struct Artifact {
+    storage: Storage,
+    animated: bool,
+    alternate: Option<Arc<[SceneObject]>>,
     path: Option<PathBuf>,
     original: Option<PathBuf>,
     bytes: u64,
@@ -91,29 +109,113 @@ struct Artifact {
     content: Content,
 }
 
+/// The manifest grants just this photo. Load thumbnails and the lightbox
+/// through the same immutable preview, even if its project is now missing.
+pub(crate) fn stored_photo(
+    path: &std::path::Path,
+    archive: &monocode_core::visual::preview::Archive,
+    renderer: &gpui::SvgRenderer,
+) -> Option<(Arc<RenderImage>, Option<PathBuf>)> {
+    if !path.is_absolute() || monocode_core::composer::image_mime(path).is_none() {
+        return None;
+    }
+    let scope = monocode_core::visual::preview::Scope::photo(path);
+    let request = Request::File {
+        path: path.to_str()?.into(),
+        poster: None,
+        line: 1,
+    };
+    let item = snapshot::read(&request, Some(&scope), Some(archive), 0, true, renderer).ok()?;
+    let Content::Picture(image) = item.content else {
+        return None;
+    };
+    Some((image, item.original))
+}
+
+pub(crate) fn capture_file(
+    file: monocode_core::visual::FileView,
+    scope: &monocode_core::visual::preview::Scope,
+    archive: &monocode_core::visual::preview::Archive,
+    renderer: &gpui::SvgRenderer,
+) -> bool {
+    let request = Request::File {
+        path: file.path,
+        poster: file.poster,
+        line: file.line,
+    };
+    snapshot::read(&request, Some(scope), Some(archive), 0, true, renderer)
+        .is_ok_and(|item| matches!(item.storage, Storage::Saved | Storage::Restored))
+}
+
+impl Artifact {
+    fn retained(&self) -> usize {
+        self.content.bytes()
+            + self
+                .alternate
+                .as_ref()
+                .map_or(0, |m| Content::Model(m.clone()).bytes())
+    }
+}
+
 pub(super) struct Slot {
     request: Request,
     result: Option<Result<Arc<Artifact>, String>>,
     page: usize,
     dark: bool,
     expanded: bool,
+    using_mesh: bool,
+    motion: playback::Motion,
+    #[cfg(target_os = "macos")]
+    live: Option<live::Live>,
     _work: Task<()>,
 }
 
 impl Slot {
+    pub(super) fn failed(&self) -> bool {
+        if self.motion.error.is_some() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(live) = &self.live {
+            return matches!(live.status(), live::Status::Failed(_));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(Ok(file)) = &self.result
+            && let Some(path) = &file.path
+            && load::play_label(path, file.bytes).is_some()
+        {
+            return false;
+        }
+        matches!(self.result, Some(Err(_))) || matches!(self.content(), Some(Content::Info(_)))
+    }
+    pub(super) fn pending(&self) -> bool {
+        if self.motion.loading() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(live) = &self.live {
+            return !live.displayed();
+        }
+        self.result.is_none() || matches!(self.content(), Some(Content::Info(_)))
+    }
     fn content(&self) -> Option<&Content> {
         Some(&self.result.as_ref()?.as_ref().ok()?.content)
     }
     pub(super) fn model(&self) -> bool {
-        matches!(self.content(), Some(Content::Model(_)))
+        self.using_mesh || matches!(self.content(), Some(Content::Model(_)))
     }
     pub(super) fn visual(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.live.is_some() {
+            return false;
+        }
         matches!(
             self.content(),
             Some(Content::Model(_) | Content::Picture(_))
         )
     }
     fn release(&self, cx: &mut App) {
+        self.motion.release(cx);
         if let Some(Ok(artifact)) = &self.result
             && let Content::Picture(image) = &artifact.content
         {
@@ -156,11 +258,17 @@ impl VisualView {
     pub(super) fn retained_previews(&self) -> usize {
         self.previews
             .values()
-            .filter_map(Slot::content)
-            .map(Content::bytes)
+            .map(|s| {
+                s.result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map_or(0, |f| f.retained())
+                    + s.motion.bytes()
+            })
             .sum()
     }
     pub(super) fn clear_previews(&mut self, cx: &mut App) {
+        self.checks.clear();
         for (_, slot) in self.previews.drain() {
             slot.release(cx)
         }
@@ -176,6 +284,7 @@ impl VisualView {
     }
 
     fn start_read(&mut self, key: String, request: Request, page: usize, cx: &mut Context<Self>) {
+        self.checks.forget(&key);
         if let Some(old) = self.previews.remove(&key) {
             old.release(cx);
         }
@@ -188,6 +297,7 @@ impl VisualView {
         let renderer = cx.svg_renderer();
         let dark = !crate::theme::is_light();
         let scope = self.scope.clone();
+        let archive = self.archive.clone();
         let task_key = key.clone();
         let request_for_job = request.clone();
         let executor = cx.background_executor().clone();
@@ -196,13 +306,23 @@ impl VisualView {
             let result = executor
                 .spawn(async move {
                     let _permit = DecodePermit::acquire().await;
-                    load::read(&request_for_job, scope.as_ref(), page, dark, &renderer)
+                    snapshot::read(
+                        &request_for_job,
+                        scope.as_ref(),
+                        archive.as_ref(),
+                        page,
+                        dark,
+                        &renderer,
+                    )
                 })
                 .await;
             let _ = this.update(cx, move |this, cx| {
                 let available = MAX_RETAINED.saturating_sub(this.retained_previews());
                 if let Some(slot) = this.previews.get_mut(&task_key) {
                     slot.result = Some(result.map(|mut file| {
+                        if file.retained() > available {
+                            file.alternate = None;
+                        }
                         if file.content.bytes() > available {
                             file.content = Content::Info(
                                 "Önizleme sınırına ulaşıldı. Dosyayı ayrı açabilirsin.".into(),
@@ -223,6 +343,10 @@ impl VisualView {
                 page,
                 dark,
                 expanded: false,
+                using_mesh: false,
+                motion: Default::default(),
+                #[cfg(target_os = "macos")]
+                live: None,
                 _work: work,
             },
         );
@@ -283,7 +407,11 @@ impl VisualView {
                     .into_any_element();
             }
         };
-        let label = info_line(&file);
+        let label = match file.storage {
+            Storage::Restored => "Sohbetteki kopya · Kaynak silinmiş veya değişmiş".to_owned(),
+            Storage::Failed => format!("Kopya saklanamadı · {}", info_line(&file)),
+            _ => info_line(&file),
+        };
         let mut tools = div()
             .flex()
             .items_center()
@@ -291,143 +419,172 @@ impl VisualView {
             .gap_2()
             .min_w_0()
             .w_full();
-        let media = match &file.content {
-            Content::Picture(image) => {
-                let open = image_lightbox::Open {
-                    source: file
-                        .original
-                        .clone()
-                        .map(image_lightbox::Source::Path)
-                        .unwrap_or_else(|| image_lightbox::Source::Preview(image.clone())),
-                    alt: label.clone().into(),
-                };
-                let frame_id = format!("visual-picture-{key}");
-                let keyboard = open.clone();
-                let height = stage.height(if self.width.get() < 360. { 200. } else { 286. });
-                let raster = image.clone();
-                div()
-                    .id(SharedString::from(frame_id.clone()))
-                    .debug_selector(move || frame_id.clone())
-                    .role(Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(format!("Tam ekran aç: {label}"))
-                    .w_full()
-                    .h(px(height))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .rounded_lg()
-                    .bg(content(0.045))
-                    .border_1()
-                    .border_color(content(0.10))
-                    .focus_visible(|s| s.border_color(accent_color()))
-                    .hover(|s| s.border_color(content(0.46)))
-                    .cursor_pointer()
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _| {
-                                let natural = raster.size(0);
-                                let fitted = contain(bounds, natural.width.0, natural.height.0);
-                                let _ = window.paint_image(
-                                    bounds,
-                                    fitted,
-                                    gpui::Corners::all(px(8.)),
-                                    raster.clone(),
-                                    0,
-                                    false,
-                                );
-                            },
+        let (control, live_surface) = self.playback(&key, &file, stage, cx);
+        let has_control = control.is_some();
+        tools = tools.children(control);
+        let alternate = self.previews[&key]
+            .using_mesh
+            .then(|| file.alternate.clone())
+            .flatten()
+            .map(Content::Model);
+        let proof = self.checks.probe(&key);
+        let media = if let Some(live) = live_surface {
+            if self.previews[&key].failed() || self.previews[&key].pending() {
+                live
+            } else {
+                proof.wrap(live)
+            }
+        } else {
+            match alternate.as_ref().unwrap_or(&file.content) {
+                Content::Picture(image) => {
+                    let open = image_lightbox::Open {
+                        source: file
+                            .original
+                            .clone()
+                            .map(|path| image_lightbox::Source::Original {
+                                path,
+                                fallback: image.clone(),
+                            })
+                            .unwrap_or_else(|| image_lightbox::Source::Preview(image.clone())),
+                        alt: label.clone().into(),
+                    };
+                    let frame_id = format!("visual-picture-{key}");
+                    let keyboard = open.clone();
+                    let height = stage.height(if self.width.get() < 360. { 200. } else { 286. });
+                    let (raster, frame, playing) = self.previews[&key].motion.raster(image);
+                    div()
+                        .id(SharedString::from(frame_id.clone()))
+                        .debug_selector(move || frame_id.clone())
+                        .role(Role::Button)
+                        .focusable()
+                        .tab_stop(true)
+                        .aria_label(format!("Tam ekran aç: {label}"))
+                        .w_full()
+                        .h(px(height))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .rounded_lg()
+                        .bg(content(0.045))
+                        .border_1()
+                        .border_color(content(0.10))
+                        .focus_visible(|s| s.border_color(accent_color()))
+                        .hover(|s| s.border_color(content(0.46)))
+                        .cursor_pointer()
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let natural = raster.size(frame);
+                                    let fitted = contain(bounds, natural.width.0, natural.height.0);
+                                    let before = window.painted_primitive_count();
+                                    let painted = window
+                                        .paint_image(
+                                            bounds,
+                                            fitted,
+                                            gpui::Corners::all(px(8.)),
+                                            raster.clone(),
+                                            frame,
+                                            false,
+                                        )
+                                        .is_ok();
+                                    let visible =
+                                        painted && window.painted_primitive_count() > before;
+                                    proof.record(fitted, visible, window);
+                                    if playing && visible && window.is_visible() {
+                                        window.request_animation_frame();
+                                    }
+                                },
+                            )
+                            .size_full(),
                         )
-                        .size_full(),
-                    )
-                    .on_click(move |_, window, cx| {
-                        window.dispatch_action(Box::new(open.clone()), cx);
-                        cx.stop_propagation()
-                    })
-                    .on_key_down(move |e, window, cx| {
-                        if activated(e) {
-                            window.dispatch_action(Box::new(keyboard.clone()), cx);
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(Box::new(open.clone()), cx);
                             cx.stop_propagation()
-                        }
-                    })
-                    .into_any_element()
-            }
-            Content::Model(objects) => self.scene(
-                key.clone(),
-                272.,
-                objects.clone(),
-                Camera {
-                    eye: [2.4, 1.8, 3.8],
-                    ..Camera::default()
-                },
-                stage,
-                cx,
-            ),
-            Content::Rows(rows) => self.node_in(
-                &Node::Table {
-                    columns: rows[0].clone(),
-                    rows: rows[1..].to_vec(),
-                },
-                format!("{key}/table"),
-                stage,
-                cx,
-            ),
-            Content::Wave(peaks) => {
-                let bars = peaks
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let h = v.clamp(0.015, 1.) * 134.;
-                        visual_rect(i as f32 * 4., (160. - h) / 2., 2.7, h)
-                    })
-                    .collect();
-                drawing(peaks.len() as f32 * 4., 160., bars, stage)
-            }
-            Content::Code(code) => {
-                if code.source.lines().count() > 8 {
-                    let own = key.clone();
-                    tools = tools.child(self.action(
-                        format!("preview-more-{key}"),
-                        if expanded { "Kısalt" } else { "Daha fazla" },
-                        move |this, _, cx| {
-                            if let Some(slot) = this.previews.get_mut(&own) {
-                                slot.expanded = !slot.expanded;
-                                this.changed(cx);
+                        })
+                        .on_key_down(move |e, window, cx| {
+                            if activated(e) {
+                                window.dispatch_action(Box::new(keyboard.clone()), cx);
+                                cx.stop_propagation()
                             }
+                        })
+                        .into_any_element()
+                }
+                Content::Model(objects) => self.scene(
+                    key.clone(),
+                    272.,
+                    objects.clone(),
+                    Camera {
+                        eye: [2.4, 1.8, 3.8],
+                        ..Camera::default()
+                    },
+                    stage,
+                    cx,
+                ),
+                Content::Rows(rows) => proof.wrap(self.node_in(
+                    &Node::Table {
+                        columns: rows[0].clone(),
+                        rows: rows[1..].to_vec(),
+                    },
+                    format!("{key}/table"),
+                    stage,
+                    cx,
+                )),
+                Content::Wave(peaks) => {
+                    let bars = peaks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let h = v.clamp(0.015, 1.) * 134.;
+                            visual_rect(i as f32 * 4., (160. - h) / 2., 2.7, h)
+                        })
+                        .collect();
+                    proof.wrap(drawing(peaks.len() as f32 * 4., 160., bars, stage))
+                }
+                Content::Code(code) => {
+                    if code.source.lines().count() > 8 {
+                        let own = key.clone();
+                        tools = tools.child(self.action(
+                            format!("preview-more-{key}"),
+                            if expanded { "Kısalt" } else { "Daha fazla" },
+                            move |this, _, cx| {
+                                if let Some(slot) = this.previews.get_mut(&own) {
+                                    slot.expanded = !slot.expanded;
+                                    this.changed(cx);
+                                }
+                            },
+                            cx,
+                        ));
+                    }
+                    let copy = code.source.clone();
+                    tools = tools.child(self.action(
+                        format!("preview-copy-{key}"),
+                        "Kesiti kopyala",
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                         },
                         cx,
                     ));
+                    proof.wrap(code_block(code, &key, expanded))
                 }
-                let copy = code.source.clone();
-                tools = tools.child(self.action(
-                    format!("preview-copy-{key}"),
-                    "Kesiti kopyala",
-                    move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                    },
-                    cx,
-                ));
-                code_block(code, &key, expanded)
-            }
-            Content::Info(message) => {
-                let name = file
-                    .path
-                    .as_deref()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .rounded_lg()
-                    .p_4()
-                    .bg(content(0.05))
-                    .child(crate::file_icons::file_type_icon(name, false, false, 38.))
-                    .child(div().min_w_0().flex_1().child(message.clone()))
-                    .into_any_element()
+                Content::Info(message) => {
+                    let name = file
+                        .path
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .rounded_lg()
+                        .p_4()
+                        .bg(content(0.05))
+                        .child(crate::file_icons::file_type_icon(name, false, false, 38.))
+                        .child(div().min_w_0().flex_1().child(message.clone()))
+                        .into_any_element()
+                }
             }
         };
         if matches!(stage, Stage::Pair | Stage::LinkedPair)
@@ -443,6 +600,18 @@ impl VisualView {
                         .flex_col()
                         .justify_center()
                         .child(media),
+                )
+                .when(has_control, |d| d.child(tools))
+                .when(
+                    matches!(file.storage, Storage::Restored | Storage::Failed),
+                    |d| {
+                        d.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(content(0.84))
+                                .child(label),
+                        )
+                    },
                 )
                 .into_any_element();
         }
@@ -482,7 +651,7 @@ impl VisualView {
                 cx,
             );
             tools = tools.child(open);
-            if matches!(file.content, Content::Info(_)) {
+            if !has_control && matches!(file.content, Content::Info(_)) {
                 tools = tools.child(self.reload(&key, page, "Yenile", cx));
             }
         }
@@ -543,9 +712,17 @@ fn code_block(code: &Code, key: &str, expanded: bool) -> AnyElement {
     let count = if expanded { 40 } else { 8 };
     let mut lines = div().min_w_full().flex().flex_col().p_3().gap(px(2.));
     for (i, line) in code.source.lines().take(count).enumerate() {
+        let ink = if code.diff && line.starts_with('+') {
+            Some(0x82edb3)
+        } else if code.diff && line.starts_with('-') {
+            Some(0xffaaa7)
+        } else {
+            None
+        };
         let styles = code
             .highlighted
             .as_ref()
+            .filter(|_| ink.is_none())
             .and_then(|h| h.lines.get(i))
             .into_iter()
             .flatten()
@@ -570,6 +747,7 @@ fn code_block(code: &Code, key: &str, expanded: bool) -> AnyElement {
                 .gap_3()
                 .min_w_full()
                 .flex_shrink_0()
+                .when_some(ink, |d, c| d.text_color(rgb(c)))
                 .child(
                     div()
                         .flex_shrink_0()

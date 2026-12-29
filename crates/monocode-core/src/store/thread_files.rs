@@ -7,6 +7,7 @@
 //! intact, even on deletion: another database or backup may reference its files.
 //! Legacy files require manual cleanup after all references are no longer needed.
 use super::Store;
+use crate::visual::preview::Archive;
 use std::path::{Path, PathBuf};
 
 const ATTACHMENTS: &str = "attachments";
@@ -63,6 +64,22 @@ impl Store {
             root.join(folder_name(&self.persisted_session_id(id)?)),
         ))
     }
+    /// Bind the handle while the caller still holds the store. A delayed UI
+    /// task must never turn an old directory path into a new write grant.
+    pub fn visual_archive(&self, id: i64) -> Result<Option<Archive>, String> {
+        if self.shared.is_some() && self.shared_writable().is_err() {
+            return Ok(None);
+        }
+        let Some(root) = self.threads_root() else {
+            return Ok(None);
+        };
+        let session = self.persisted_session_id(id)?;
+        if session.starts_with(REMOTE_PREFIX) {
+            return Ok(None);
+        }
+        let archive = Archive::new(root.join(folder_name(&session)));
+        Ok(self.session_row_exists(&session)?.then_some(archive))
+    }
     /// Where pasted images and other app-made attachments for `id` are written.
     pub fn thread_attachments_dir(&self, id: i64) -> Result<Option<PathBuf>, String> {
         Ok(self.thread_dir(id)?.map(|dir| dir.join(ATTACHMENTS)))
@@ -117,6 +134,9 @@ impl Store {
         let Some(root) = self.threads_root() else {
             return Ok(0);
         };
+        if root.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+            return Ok(0);
+        }
         let entries = match std::fs::read_dir(&root) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -134,7 +154,7 @@ impl Store {
             if id.starts_with(REMOTE_PREFIX) || self.session_row_exists(&id)? {
                 continue;
             }
-            if std::fs::remove_dir_all(entry.path()).is_ok() {
+            if Archive::remove_thread(&entry.path()).is_ok() {
                 removed += 1;
             }
         }
@@ -161,7 +181,7 @@ impl Store {
 
 pub(super) fn remove_dir(dir: Option<PathBuf>) {
     if let Some(dir) = dir {
-        match std::fs::remove_dir_all(&dir) {
+        match Archive::remove_thread(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             // The startup sweep retries anything left behind.
@@ -201,20 +221,27 @@ mod tests {
         let deleted = store.create("claude", "/tmp").unwrap().id;
         let kept_dir = store.thread_attachments_dir(kept).unwrap().unwrap();
         let deleted_dir = store.thread_dir(deleted).unwrap().unwrap();
+        let retained = store.visual_archive(kept).unwrap().unwrap().row(1);
+        let pending = store.visual_archive(deleted).unwrap().unwrap().row(2);
         std::fs::create_dir_all(&kept_dir).unwrap();
         std::fs::create_dir_all(deleted_dir.join(ATTACHMENTS)).unwrap();
         std::fs::write(deleted_dir.join(ATTACHMENTS).join("pasted.png"), b"png").unwrap();
 
         store.delete(deleted).unwrap();
+        assert!(store.visual_archive(deleted).unwrap().is_none());
+        assert!(pending.save(&["later"], b"late").is_err());
         assert!(!deleted_dir.exists());
         assert!(kept_dir.exists());
 
         let root = store.threads_root().unwrap();
         let orphan = root.join(folder_name("gone"));
+        let orphaned = Archive::new(orphan.clone()).photo(3);
         let remote = root.join(folder_name("remote:env:1"));
         std::fs::create_dir_all(&orphan).unwrap();
         std::fs::create_dir_all(&remote).unwrap();
         assert_eq!(store.sweep_thread_dirs().unwrap(), 1);
+        assert!(orphaned.save(&["preview"], b"gone").is_err());
+        retained.save(&["preview"], b"kept").unwrap();
         assert!(!orphan.exists());
         assert!(remote.exists());
         assert!(kept_dir.exists());

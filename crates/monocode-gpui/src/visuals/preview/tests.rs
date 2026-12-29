@@ -163,10 +163,24 @@ fn svg_and_mermaid_show_rendered_content() {
     };
     assert_eq!(svg.size(0).width.0, 2 * svg.size(0).height.0);
     fs::write(dir.0.join("flow.mmd"), "graph LR\n A --> B\n").unwrap();
-    assert!(matches!(
-        dir.load(dir.request("flow.mmd")).unwrap().content,
-        Content::Picture(_)
-    ));
+    let archive =
+        monocode_core::visual::preview::Archive::new(dir.0.join("db.threads/chat")).row(1);
+    let scope =
+        monocode_core::visual::preview::Scope::new(&dir.0, &Default::default(), Arc::default());
+    let read = |dark| {
+        snapshot::read(
+            &dir.request("flow.mmd"),
+            Some(&scope),
+            Some(&archive),
+            0,
+            dark,
+            &gpui::SvgRenderer::new(Arc::new(())),
+        )
+        .unwrap()
+    };
+    assert!(matches!(read(true).content, Content::Picture(_)));
+    fs::remove_file(dir.0.join("flow.mmd")).unwrap();
+    assert_eq!(read(false).storage, Storage::Restored);
 }
 
 #[cfg(target_os = "macos")]
@@ -202,6 +216,24 @@ fn actual_pdf_pages_audio_samples_and_video_frames() {
     assert_eq!(count, 2);
     assert!(second.size(0).width.0 > second.size(0).height.0);
     assert!(macos::thumbnail(&dir.0.join("pages.pdf"), 2).is_none());
+    let scope =
+        monocode_core::visual::preview::Scope::new(&dir.0, &Default::default(), Arc::default());
+    let archive =
+        monocode_core::visual::preview::Archive::new(dir.0.join("db.threads/chat")).row(1);
+    let read = |page| {
+        snapshot::read(
+            &dir.request("pages.pdf"),
+            Some(&scope),
+            Some(&archive),
+            page,
+            true,
+            &gpui::SvgRenderer::new(Arc::new(())),
+        )
+    };
+    assert_eq!(read(0).unwrap().storage, Storage::Saved);
+    fs::write(dir.0.join("pages.pdf"), b"new revision").unwrap();
+    assert!(read(1).is_err());
+    assert_eq!(read(0).unwrap().storage, Storage::Restored);
 
     let mut wav = b"RIFF".to_vec();
     wav.extend(16036u32.to_le_bytes());
@@ -293,5 +325,315 @@ fn large_poster_opens_the_original_pixels_while_the_source_opens_the_model() {
         };
         assert_eq!(image.size(0).width.0, 1280);
         assert_eq!(image.size(0).height.0, 480);
+    }
+}
+
+impl Example {
+    fn archived(&self, request: Request, turn: &str) -> Result<Artifact, String> {
+        let scope = monocode_core::visual::preview::Scope::new(
+            &self.0,
+            &Default::default(),
+            Arc::default(),
+        );
+        let archive =
+            monocode_core::visual::preview::Archive::new(self.0.join("db.threads/session"))
+                .message(turn);
+        snapshot::read(
+            &request,
+            Some(&scope),
+            Some(&archive),
+            0,
+            true,
+            &gpui::SvgRenderer::new(Arc::new(())),
+        )
+    }
+}
+
+#[test]
+fn archive_restores_what_was_shown_even_after_replacement_or_deletion() {
+    let dir = Example::new();
+    let source = dir.0.join("v.png");
+    let create = |r| {
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([r, 35, 99, 255]))
+            .save(&source)
+            .unwrap()
+    };
+    let value = |turn| dir.archived(dir.request("v.png"), turn).unwrap();
+    let pixel = |item: Artifact| {
+        let Content::Picture(image) = item.content else {
+            panic!("missing pixels")
+        };
+        image.as_bytes(0).unwrap()[2]
+    };
+    create(17);
+    assert_eq!(pixel(value("v1")), 17);
+    create(44);
+    assert_eq!(pixel(value("v1")), 17);
+    assert_eq!(pixel(value("v2")), 44);
+    fs::remove_file(source).unwrap();
+    let restored = value("v1");
+    assert!(restored.path.is_none() && restored.original.is_none());
+    assert_eq!(restored.storage, Storage::Restored);
+    assert_eq!(pixel(restored), 17);
+    assert_eq!(pixel(value("v2")), 44);
+    assert!(dir.archived(dir.request("v.png"), "different").is_err());
+}
+
+#[test]
+fn archive_preserves_poster_mesh_table_and_only_the_displayed_text_excerpt() {
+    let dir = Example::new();
+    let read = |path| dir.archived(dir.request(path), "turn").unwrap();
+    for (name, text) in [
+        ("test.obj", "v 0 0 0\nv 2 0 0\nv 0 2 0\nf 1 2 3\n"),
+        ("data.csv", "A,B\n1,2"),
+        ("src.rs", "fn main() {}"),
+    ] {
+        let path = dir.0.join(name);
+        fs::write(&path, text).unwrap();
+        assert_eq!(read(name).storage, Storage::Saved);
+        fs::remove_file(&path).unwrap();
+    }
+    assert!(matches!(read("test.obj").content, Content::Model(_)));
+    assert!(matches!(read("data.csv").content,Content::Rows(r) if r[1][0]=="1"));
+    assert!(matches!(read("src.rs").content,Content::Code(c) if c.source=="fn main() {}"));
+    image::RgbaImage::from_pixel(10, 20, image::Rgba([1, 2, 3, 255]))
+        .save(dir.0.join("poster.png"))
+        .unwrap();
+    fs::write(dir.0.join("x.blend"), b"invalid").unwrap();
+    let request = Request::File {
+        path: "x.blend".into(),
+        poster: Some("poster.png".into()),
+        line: 1,
+    };
+    assert_eq!(
+        dir.archived(request.clone(), "turn").unwrap().storage,
+        Storage::Saved
+    );
+    fs::remove_file(dir.0.join("poster.png")).unwrap();
+    fs::remove_file(dir.0.join("x.blend")).unwrap();
+    assert!(matches!(
+        dir.archived(request, "turn").unwrap().content,
+        Content::Picture(_)
+    ));
+}
+
+#[test]
+fn fully_transparent_images_and_empty_files_are_not_successful_previews() {
+    let dir = Example::new();
+    image::RgbaImage::new(12, 8)
+        .save(dir.0.join("blank.png"))
+        .unwrap();
+    fs::write(dir.0.join("empty.txt"), b"").unwrap();
+    for name in ["blank.png", "empty.txt"] {
+        let result = dir.archived(dir.request(name), "turn").unwrap();
+        assert_ne!(result.storage, Storage::Saved);
+        assert!(matches!(result.content, Content::Info(_)));
+    }
+}
+
+#[test]
+fn user_photos_restore_for_both_tiles_and_lightbox_without_path_access() {
+    let dir = Example::new();
+    let photo = dir.0.join("drop.png");
+    let archive =
+        monocode_core::visual::preview::Archive::new(dir.0.join("store.threads/chat")).photo(111);
+    let renderer = gpui::SvgRenderer::new(Arc::new(()));
+    image::RgbaImage::from_pixel(48, 30, image::Rgba([12, 34, 56, 255]))
+        .save(&photo)
+        .unwrap();
+    let (original, _) = stored_photo(&photo, &archive, &renderer).unwrap();
+    fs::remove_file(&photo).unwrap();
+    let (copy, path) = stored_photo(&photo, &archive, &renderer).unwrap();
+    assert!(path.is_none());
+    assert_eq!(original.as_bytes(0), copy.as_bytes(0));
+    assert!(stored_photo(&photo, &archive.photo(112), &renderer).is_none());
+}
+
+#[test]
+fn attachment_access_is_exact_and_never_follows_replacement_links() {
+    let dir = Example::new();
+    let photo = dir.0.join("photo.png");
+    let sibling = dir.0.join("other.png");
+    fs::write(&photo, b"one").unwrap();
+    fs::write(&sibling, b"two").unwrap();
+    let scope = monocode_core::visual::preview::Scope::photo(&photo);
+    assert!(scope.resolve(photo.to_str().unwrap()).is_ok());
+    assert!(scope.resolve(sibling.to_str().unwrap()).is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&photo).unwrap();
+        std::os::unix::fs::symlink(sibling, &photo).unwrap();
+        assert!(scope.resolve(photo.to_str().unwrap()).is_err());
+    }
+}
+
+#[test]
+fn a_blender_export_keeps_interactive_geometry_and_its_poster_in_history() {
+    // Optional real-world regression input. The core has in-tree synthetic
+    // coverage across SDNA versions, compressed data and malformed scenes.
+    let Some(sample) = std::env::var_os("MONOCODE_TEST_BLEND") else {
+        return;
+    };
+    let dir = Example::new();
+    let path = dir.0.join("cube.blend");
+    fs::copy(sample, &path).unwrap();
+    let load = || dir.archived(dir.request("cube.blend"), "turn").unwrap();
+    let first = load();
+    assert!(matches!(first.content, Content::Picture(_)));
+    fs::remove_file(path).unwrap();
+    let copy = load();
+    assert_eq!(copy.storage, Storage::Restored);
+    let geometry = &copy.alternate.as_ref().unwrap()[0].geometry;
+    assert!(
+        matches!(geometry,monocode_core::visual::Geometry::Mesh{vertices,indices} if vertices.len()==8 && indices.len()==12)
+    );
+}
+
+fn write_motion(path: &std::path::Path) {
+    let mut gif = image::codecs::gif::GifEncoder::new(fs::File::create(path).unwrap());
+    gif.set_repeat(image::codecs::gif::Repeat::Infinite)
+        .unwrap();
+    for color in [[16, 32, 64, 255], [192, 64, 32, 255]] {
+        gif.encode_frame(image::Frame::from_parts(
+            image::RgbaImage::from_pixel(20, 12, image::Rgba(color)),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(250, 1),
+        ))
+        .unwrap();
+    }
+}
+
+#[test]
+fn motion_has_a_real_poster_and_a_saved_still_after_deletion() {
+    let dir = Example::new();
+    let path = dir.0.join("demo.gif");
+    write_motion(&path);
+    let file = dir.archived(dir.request("demo.gif"), "motion").unwrap();
+    assert!(file.animated);
+    let Content::Picture(poster) = &file.content else {
+        panic!("no poster");
+    };
+    let clip = load::motion(&path).unwrap();
+    let index = clip.frame(std::time::Duration::from_millis(260));
+    assert_eq!(index, 1);
+    let image = clip.image;
+    assert_ne!(poster.as_bytes(0), image.as_bytes(index));
+    assert_eq!(&image.as_bytes(index).unwrap()[..4], &[32, 64, 192, 255]);
+    fs::remove_file(path).unwrap();
+    let saved = dir.archived(dir.request("demo.gif"), "motion").unwrap();
+    assert!(!saved.animated);
+    assert!(matches!(saved.content, Content::Picture(_)));
+}
+
+#[gpui::test]
+fn deleted_file_view_reopens_in_a_fresh_window_and_is_verified(cx: &mut gpui::TestAppContext) {
+    let dir = Example::new();
+    let photo = dir.0.join("first.png");
+    image::RgbaImage::from_pixel(46, 30, image::Rgba([230, 47, 16, 255]))
+        .save(&photo)
+        .unwrap();
+    for restored in [false, true] {
+        if restored {
+            fs::remove_file(&photo).unwrap();
+        }
+        let root = dir.0.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = VisualView::media(
+                        Node::File {
+                            path: "first.png".into(),
+                            poster: None,
+                            line: 1,
+                        },
+                        cx,
+                    );
+                    view.set_root(root.to_str(), cx);
+                    view.set_archive(
+                        Some(
+                            monocode_core::visual::preview::Archive::new(
+                                root.join("db.threads/chat"),
+                            )
+                            .row(9),
+                        ),
+                        cx,
+                    );
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear(cx);
+            w.present_if_needed();
+        });
+        window
+            .update(visual, |view, w, _| {
+                let slot = &view.previews["root"];
+                let file = slot.result.as_ref().unwrap().as_ref().unwrap();
+                assert_eq!(
+                    file.storage,
+                    if restored {
+                        Storage::Restored
+                    } else {
+                        Storage::Saved
+                    }
+                );
+                let Content::Picture(image) = &file.content else {
+                    panic!("missing visual");
+                };
+                assert!(w.has_image_atlas_entry(image));
+                assert_eq!(view.draw_status(), verification::Status::Drawn);
+                assert_eq!(&image.as_bytes(0).unwrap()[..4], &[16, 47, 230, 255]);
+                w.remove_window();
+            })
+            .unwrap();
+    }
+}
+
+#[gpui::test]
+fn animated_file_only_plays_after_intent_and_stops_on_pause(cx: &mut gpui::TestAppContext) {
+    let dir = Example::new();
+    write_motion(&dir.0.join("demo.gif"));
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            cx.new(|cx| {
+                let mut view = VisualView::media(
+                    Node::File {
+                        path: "demo.gif".into(),
+                        poster: None,
+                        line: 1,
+                    },
+                    cx,
+                );
+                view.set_root(dir.0.to_str(), cx);
+                view
+            })
+        })
+        .unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    let playing = |v: &mut gpui::VisualTestContext| {
+        window
+            .update(v, |view, _, _| {
+                let slot = &view.previews["root"];
+                let Content::Picture(poster) = slot.content().unwrap() else {
+                    panic!("poster")
+                };
+                slot.motion.raster(poster).2
+            })
+            .unwrap()
+    };
+    assert!(!playing(visual));
+    for expected in [true, false, true, false] {
+        let bounds = visual.debug_bounds("preview-motion-root").unwrap();
+        visual.simulate_click(bounds.center(), Default::default());
+        visual.run_until_parked();
+        assert_eq!(playing(visual), expected);
     }
 }
