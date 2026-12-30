@@ -16,7 +16,7 @@ final class WindowWallpaper {
   private static var runningProducer: URL? {
     producer { id in
       NSRunningApplication.runningApplications(withBundleIdentifier: id)
-        .first(where: { !$0.isTerminated })?.bundleURL
+        .lazy.filter { !$0.isTerminated }.compactMap(\.bundleURL).first
     }
   }
 
@@ -26,6 +26,8 @@ final class WindowWallpaper {
   }
 
   private weak var host: NSView?
+  private let root: URL
+  private let findProducer: @MainActor () -> URL?
   private let view = WallpaperView(frame: .zero)
   private var signal: ((Bool) -> Void)?
   private var observations: [(NotificationCenter, NSObjectProtocol)] = []
@@ -33,6 +35,7 @@ final class WindowWallpaper {
   private var producerURL: URL?
   private var registrations: [Int32] = []
   private var pending: Task<Void, Never>?
+  private var lossDeadline: ContinuousClock.Instant?
   private var selected: WallpaperSource?
   private var timeline: PlaybackTimeline?
   private var fallback: URL?
@@ -44,8 +47,12 @@ final class WindowWallpaper {
   private var inactive = false
   private var locked = false
 
-  init(host: NSView, signal: @escaping (Bool) -> Void) {
+  init(host: NSView, root: URL = URL.applicationSupportDirectory.appending(path: "Marea"),
+       findProducer: @escaping @MainActor () -> URL? = { WindowWallpaper.runningProducer },
+       signal: @escaping (Bool) -> Void) {
     self.host = host
+    self.root = root
+    self.findProducer = findProducer
     self.signal = signal
     let workspace = NSWorkspace.shared.notificationCenter
     let app = NotificationCenter.default
@@ -53,7 +60,7 @@ final class WindowWallpaper {
     // Menu-bar apps may exit without a workspace termination notification.
     applications = NSWorkspace.shared.observe(\.runningApplications, options: []) { [weak self] _, _ in
       Task { @MainActor [weak self] in
-        guard let self, self.signal != nil, self.producerURL != Self.runningProducer else { return }
+        guard let self, self.signal != nil, self.producerURL != self.findProducer() else { return }
         self.refresh()
       }
     }
@@ -121,11 +128,14 @@ final class WindowWallpaper {
     let file = path.map { URL(fileURLWithPath: $0) }
     // GPUI already caches PNG, JPEG, etc. ImageIO handles the macOS HEIC fallback.
     let next = file.flatMap { ["heic", "heif"].contains($0.pathExtension.lowercased()) ? $0 : nil }
-    if fallback != next || display != displayNumber || (selected == nil && pending == nil) {
+    // GPUI updates on activation and bounds changes. A system still can have
+    // the same path after Marea recovers, so don't treat it as a live selection.
+    let unchanged = fallback == next && display == displayNumber
+    if unchanged, case .video = selected {
+      applyPlayback()
+    } else if !unchanged || pending == nil {
       fallback = next
       refresh()
-    } else {
-      applyPlayback()
     }
   }
 
@@ -146,13 +156,16 @@ final class WindowWallpaper {
     guard let number else { return }
     let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue()
     let displayID = uuid.map { CFUUIDCreateString(nil, $0) as String }
-    let app = Self.runningProducer
+    let app = findProducer()
     producerURL = app
-    let root = URL.applicationSupportDirectory.appending(path: "Marea")
     let system = fallback.map(WallpaperSource.still)
-    pending = Task { [weak self] in
-      let (source, clock, options) = await Self.selection(root, app, displayID)
+    pending = Task { [weak self, root] in
+      let (selection, options) = await Self.selection(root, app, displayID)
       guard !Task.isCancelled else { return }
+      if selection == nil, self?.deferFallback() == true { return }
+      if selection != nil { self?.lossDeadline = nil }
+      let source = selection?.source
+      let clock = selection?.timeline
       // Timing changes update the existing player, even when the movie is unchanged.
       self?.timeline = clock?.state == .closed ? clock?.changing(to: .paused) : clock
       self?.paused = options?.manuallyPaused ?? false
@@ -175,17 +188,34 @@ final class WindowWallpaper {
     }
   }
 
+  /// Keep the verified player through a brief producer or file lookup failure.
+  /// Recheck even without a notification. Repeated misses share one deadline.
+  private func deferFallback() -> Bool {
+    guard case .video = selected else { return false }
+    let now = ContinuousClock.now
+    let deadline = lossDeadline ?? now + .milliseconds(2500)
+    guard now < deadline else { return false }
+    lossDeadline = deadline
+    applyPlayback()
+    pending = Task { [weak self] in
+      do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+      guard !Task.isCancelled else { return }
+      self?.refresh()
+    }
+    return true
+  }
+
   nonisolated private static func selection(_ root: URL, _ app: URL?, _ screen: String?) async
-    -> (WallpaperSource?, PlaybackTimeline?, Options?) {
-    guard let (source, timeline) = WallpaperSource.resolve(root: root, app: app, display: screen)
-    else { return (nil, nil, nil) }
-    if let timeline { return (source, timeline, nil) }
+    -> (WallpaperSource.Selection?, Options?) {
+    let selection = WallpaperSource.resolve(root: root, app: app, display: screen)
+    guard selection?.source != nil, selection?.timeline == nil else { return (selection, nil) }
     // Older Marea builds published the scene alone.
     let data = CFPreferencesCopyAppValue("desktop.v1" as CFString, "com.sinanmertsener.Marea" as CFString) as? Data
-    return (source, nil, data.flatMap { try? JSONDecoder().decode(Options.self, from: $0) })
+    return (selection, data.flatMap { try? JSONDecoder().decode(Options.self, from: $0) })
   }
 
   private func present(_ source: WallpaperSource?, _ media: WallpaperMedia?) {
+    lossDeadline = nil
     let wasAttached = view.superview != nil
     if let media, let host, let parent = host.superview {
       selected = source

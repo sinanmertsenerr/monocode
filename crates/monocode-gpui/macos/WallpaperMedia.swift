@@ -29,11 +29,21 @@ enum WallpaperSource: Equatable, Sendable {
     let byteCount: Int64
   }
 
-  static func resolve(root: URL, app: URL?, display: String?) -> (source: Self, timeline: PlaybackTimeline?)? {
-    guard let app, directory(root),
-          let desktop = read(Desktop.self, root.appending(path: "desktop.json"), limit: 2048),
-          desktop.displayID == nil || desktop.displayID == display,
-          let choice = desktop.selection else { return nil }
+  /// A readable, cleared or display-restricted selection is authoritative.
+  /// A missing producer or unreadable snapshot can be temporary during a handoff.
+  struct Selection: Sendable {
+    static let inactive = Selection(source: nil, timeline: nil)
+    let source: WallpaperSource?
+    let timeline: PlaybackTimeline?
+  }
+
+  static func resolve(root: URL, app: URL?, display: String?) -> Selection? {
+    guard directory(root),
+          let desktop = read(Desktop.self, root.appending(path: "desktop.json"), limit: 2048)
+    else { return nil }
+    guard desktop.displayID == nil || desktop.displayID == display,
+          let choice = desktop.selection else { return .inactive }
+    guard let app else { return nil }
     let id = choice.id
     let ext = choice.fileExtension
     let movie, poster: URL
@@ -60,7 +70,7 @@ enum WallpaperSource: Equatable, Sendable {
             record.id == id, record.ext == ext, record.byteCount == size(movie) else { return nil }
     }
     guard size(movie) != nil, let bytes = size(poster), bytes <= 32 * 1024 * 1024 else { return nil }
-    return (.video(movie, poster), desktop.timeline)
+    return Selection(source: .video(movie, poster), timeline: desktop.timeline)
   }
 
   private static func directory(_ url: URL) -> Bool {

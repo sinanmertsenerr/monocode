@@ -32,6 +32,8 @@ enum WallpaperTests {
     precondition(source() == nil, "Never display the lock-only selection")
     try select("tide", screen: "main")
     precondition(source(nil) == nil && source("second") == nil)
+    precondition(WallpaperSource.resolve(root: root, app: app, display: "second") != nil,
+                 "Another display's selection must take effect immediately")
     precondition(source() == .video(movie, poster))
     precondition(WallpaperSource.resolve(root: root, app: nil, display: "main") == nil)
     let island = root.appending(path: "DynamicIsland.app")
@@ -145,10 +147,84 @@ enum WallpaperTests {
     precondition(running.distance(from: player.currentTime().seconds, in: media.range) < 0.05)
     view.clear()
     precondition(view.video.player == nil && view.layer?.contents == nil && player.currentItem == nil)
+    try await checkSourceInterruptions(root: root, app: app, poster: poster)
     try fm.removeItem(at: localMovie)
     try fm.createSymbolicLink(at: localMovie, withDestinationURL: movie)
     precondition(source() == nil, "An external link is not an imported video")
-    print("PASS display matching, import validation, lock isolation, poster, muted loop, pause, resume and cleanup")
+    print("PASS display matching, import validation, lock isolation, source recovery, muted loop, pause, resume and cleanup")
+  }
+
+  private static func checkSourceInterruptions(root: URL, app: URL, poster: URL) async throws {
+    _ = NSApplication.shared
+    let rect = NSRect(x: 0, y: 0, width: 480, height: 300)
+    let window = NSWindow(contentRect: rect, styleMask: [], backing: .buffered, defer: false)
+    let host = NSView(frame: rect)
+    window.contentView!.addSubview(host)
+    let system = root.appending(path: "desktop.heic")
+    // ImageIO detects the black fixture by its bytes. The video has a nonblack poster.
+    try FileManager.default.copyItem(at: poster, to: system)
+    var producer: URL? = app
+    let owner = WindowWallpaper(host: host, root: root, findProducer: { producer }) { _ in }
+    defer { owner.close() }
+    func refresh() {
+      NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+    }
+    func wait(timeout: Duration = .seconds(5), _ condition: () -> Bool) async throws {
+      let limit = ContinuousClock.now + timeout
+      while !condition(), ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(20)) }
+      precondition(condition(), "Expected wallpaper transition")
+    }
+    func picture() -> WallpaperView? {
+      window.contentView?.subviews.compactMap { $0 as? WallpaperView }.first
+    }
+    owner.update(path: system.path, reduceMotion: false)
+    try await wait { picture() != nil }
+    let view = picture()!
+    // The test window stays offscreen. Start its player without changing system preferences.
+    view.setPlaying(true)
+    let player = view.video.player!
+    producer = nil
+    refresh()
+    try await Task.sleep(for: .milliseconds(350))
+    guard view.video.player === player else {
+      print("FAIL a transient producer lookup replaced the video with the system still")
+      exit(1)
+    }
+    // No recovery notification. The controller must re-read before committing the still.
+    producer = app
+    try await Task.sleep(for: .seconds(2.7))
+    precondition(view.video.player === player, "Do not commit a stale fallback after recovery")
+
+    let desktop = root.appending(path: "desktop.json")
+    let original = try Data(contentsOf: desktop)
+    try Data("{".utf8).write(to: desktop, options: .atomic)
+    refresh()
+    try await Task.sleep(for: .milliseconds(300))
+    precondition(view.video.player === player, "An unreadable desktop record is not a removal")
+
+    // An explicit removal supersedes the pending retry immediately.
+    try Data("{}".utf8).write(to: desktop, options: .atomic)
+    refresh()
+    try await wait(timeout: .seconds(1)) { view.video.player == nil }
+    precondition(player.currentItem == nil)
+    try original.write(to: desktop, options: .atomic)
+    refresh()
+    try await wait {
+      view.setPlaying(true)
+      return view.video.player != nil
+    }
+    let restored = view.video.player!
+    try Data("{".utf8).write(to: desktop, options: .atomic)
+    refresh()
+    try await wait { view.video.player == nil }
+    precondition(view.layer?.contents != nil && restored.currentItem == nil)
+    // A late recovery can arrive without a focus or producer notification.
+    try original.write(to: desktop, options: .atomic)
+    owner.update(path: system.path, reduceMotion: false)
+    try await wait(timeout: .seconds(2)) {
+      view.setPlaying(true)
+      return view.video.player != nil
+    }
   }
 
   private static func makeMovie(at file: URL) async throws {
